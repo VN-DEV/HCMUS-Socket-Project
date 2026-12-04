@@ -20,6 +20,10 @@ file(GLOB_RECURSE PROJECT_SOURCES
 add_executable(lan_chat WIN32 ${PROJECT_SOURCES})
 target_include_directories(lan_chat PRIVATE src)
 
+if(WIN32)
+    target_compile_definitions(lan_chat PRIVATE NOMINMAX)
+endif()
+
 target_link_libraries(lan_chat PRIVATE 
     Qt6::Widgets 
     Threads::Threads
