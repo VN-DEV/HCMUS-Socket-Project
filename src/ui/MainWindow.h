@@ -1,5 +1,9 @@
 #pragma once
 
+#include "network/UdpDiscovery.h"
+#include "network/TcpServer.h"
+#include "chat/ChatManager.h"
+
 #include <QMainWindow>
 #include <QListWidget>
 #include <QScrollArea>
@@ -14,29 +18,16 @@
 #include <vector>
 #include <string>
 
-#include "network/UdpDiscovery.h"
-
 /*
  * ============================================================================
- * TẬP TIN: src/ui/MainWindow.h
- * NGƯỜI PHỤ TRÁCH: Nguyễn Mạnh Trí
- * 
- * MÔ TẢ:
- * Cửa sổ giao diện chính:
- * - Cột Sidebar bên trái: Phong cách Discord Dark Theme (#2B2D31), bo góc 12px.
- * - Khung trò chuyện bên phải: Bong bóng tin nhắn bo tròn dạng viên thuốc chuẩn
- *   Messenger (Messenger Rounded Pill Bubbles):
- *   + Tin gửi đi (phải): Nằm sát lề phải, bo tròn 18px dạng viên thuốc ôm sát chữ.
- *   + Tin nhận về (trái): Nằm sát lề trái kèm avatar tròn, nền tối bo tròn 18px.
+ * TAP TIN: src/ui/MainWindow.h
+ * NGUOI PHU TRACH: Nguyen Manh Tri (Tich hop backend mang: Do Duy Truong)
+ *
+ * MO TA:
+ * Cua so giao dien chinh ket noi day du UDP Peer Discovery, TCP Server,
+ * TcpConnection va ChatManager de nhan tin va truyen file P2P thoi gian thuc.
  * ============================================================================
  */
-
-struct UiChatMessage {
-    QString sender;
-    QString text;
-    QString timeStr;
-    bool isMine;
-};
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -45,22 +36,22 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
 
-    // Cập nhật thông tin bản thân hiển thị trên thanh User Profile mini
+    // Cap nhat thong tin ban than va khoi dong TcpServer + UdpDiscovery
     void setMyProfile(const QString& name, const QString& ip, int port);
 
-    // Thêm hoặc cập nhật một peer vào danh sách bạn bè online
+    // Them hoac cap nhat mot peer vao danh sach ban be online
     void addOrUpdatePeer(const QString& name, const QString& ip, int port, const QString& status, int unreadCount = 0);
 
-    // Xóa một peer khỏi danh sách khi bị timeout 10s
+    // Xoa mot peer khoi danh sach khi bi timeout 10s
     void removePeer(const QString& peerKey);
 
-    // Thêm một tin nhắn vào khung chat theo dạng bong bóng Messenger
+    // Them mot tin nhan vao khung chat theo dang bong bong Messenger
     void appendChatMessage(const QString& sender, const QString& text, const QString& timeStr, bool isMine);
 
-    // Cập nhật tiến độ truyền nhận file (%)
+    // Cap nhat tien do truyen nhan file (%)
     void setFileProgress(int percent, const QString& statusText);
 
-    // Ẩn thanh tiến độ truyền file
+    // An thanh tien do truyen file
     void hideFileProgress();
 
 private slots:
@@ -68,28 +59,32 @@ private slots:
     void onSendFileClicked();
     void onPeerSelected(QListWidgetItem* item);
     void onRefreshPeerList();
+    void onStatusChanged(int index);
     void onToggleTheme();
+    void onDisconnectClicked();
 
 private:
     void setupUi();
+    void setupBackendCallbacks();
     void applyStyleSheet();
-    void initMockData();
     void renderMessageBubble(const QString& sender, const QString& text, const QString& timeStr, bool isMine);
+    void appendSystemNotice(const QString& text, bool isError = false);
+    void updatePeerUnreadBadge(const QString& peerKey, int unreadCount);
     void scrollToBottom();
 
-        // Các thành phần cột trái (Sidebar Modern Card)
-    QLabel* m_myProfileLabel = nullptr;      // Tên hiển thị (LEGION)
-    QLabel* m_myEndpointLabel = nullptr;     // Cổng TCP (Port: 5001)
-    QComboBox* m_statusCombo = nullptr;      // Dropdown Trực tuyến / Bận
-    QLabel* m_peerCountLabel = nullptr;      // Tiêu đề: Bạn bè trong mạng LAN (0)
-    QListWidget* m_peerListWidget = nullptr; // Danh sách bạn bè
+    // Cac thanh phan cot trai (Sidebar)
+    QLabel* m_myProfileLabel = nullptr;
+    QLabel* m_myEndpointLabel = nullptr;
+    QComboBox* m_statusCombo = nullptr;
+    QLabel* m_peerCountLabel = nullptr;
+    QListWidget* m_peerListWidget = nullptr;
 
-    // Các thành phần cột phải (Chat Area)
-    QLabel* m_partnerHeaderLabel = nullptr;  // Tiêu đề: "Chưa chọn người nhận"
-    QLabel* m_partnerStatusLabel = nullptr;  // Phụ đề hướng dẫn
-    QLabel* m_connectedBadge = nullptr;      // Nhãn viên thuốc "Đã kết nối"
-    QPushButton* m_disconnectBtn = nullptr;  // Nút "Ngắt kết nối" (đỏ nhạt)
-    QPushButton* m_themeBtn = nullptr;       // Nut chuyen Dark/Light mode
+    // Cac thanh phan cot phai (Chat Area)
+    QLabel* m_partnerHeaderLabel = nullptr;
+    QLabel* m_partnerStatusLabel = nullptr;
+    QLabel* m_connectedBadge = nullptr;
+    QPushButton* m_disconnectBtn = nullptr;
+    QPushButton* m_themeBtn = nullptr;
 
     QScrollArea* m_chatScrollArea = nullptr;
     QWidget* m_scrollContent = nullptr;
@@ -99,11 +94,9 @@ private:
     QLabel* m_fileProgressLabel = nullptr;
     QWidget* m_fileProgressContainer = nullptr;
 
-    void onDisconnectClicked(); // Thêm slot này
-
-    QPushButton* m_sendFileBtn = nullptr;    // Nút tròn "+" đính kèm file
-    QLineEdit* m_messageInput = nullptr;     // Ô gõ tin nhắn bo viên thuốc
-    QPushButton* m_sendBtn = nullptr;        // Nút tròn gửi tin
+    QPushButton* m_sendFileBtn = nullptr;
+    QLineEdit* m_messageInput = nullptr;
+    QPushButton* m_sendBtn = nullptr;
     bool m_isDarkMode = false;
 
     QString m_currentPeerKey;
@@ -111,14 +104,8 @@ private:
     QString m_myName = "";
     int m_myTcpPort = 0;
 
-    UdpDiscovery m_UdpDiscovery; // Quản lý phát hiện peer qua UDP broadcast
-    QTimer* m_refreshTimer = nullptr; // Timer tự động refresh danh sách peer mỗi 5s
-
-    // Lưu trữ lịch sử tin nhắn dạng danh sách cấu trúc cho từng bạn chat (Key: "IP:Port")
-    std::map<QString, std::vector<UiChatMessage>> m_chatHistories;
-
-    // Socket TCP giữ cổng để không cho cửa sổ khác chọn trùng
-    SOCKET m_tcpListenSock = INVALID_SOCKET;
-    void startTcpListener(int port);
-    void stopTcpListener();
+    UdpDiscovery m_UdpDiscovery;
+    TcpServer m_tcpServer;
+    ChatManager m_chatManager;
+    QTimer* m_refreshTimer = nullptr;
 };
