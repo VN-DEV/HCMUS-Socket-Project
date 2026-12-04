@@ -1,81 +1,612 @@
 #include "ChatManager.h"
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
 #include <iostream>
 
-/*
- * ============================================================================
- * FILE: src/chat/ChatManager.cpp
- * NGUOI PHU TRACH: Mai Huu Tri
- * 
- * HUONG DAN HIEN THUC:
- * 
- * 1. Ham selectPartner(peerKey):
- *    - Gan m_currentPartnerKey = peerKey.
- *    - Reset m_unreadCounts[peerKey] = 0.
- *    - Goi onUnreadCountChanged(peerKey, 0).
- * 
- * 2. Ham getOrCreateConnection(ip, port):
- *    - Kiem tra trong m_connections da co socket voi key "IP:port" chua.
- *    - Neu chua co hoac bi ngat:
- *      + Tao socket, goi connect() toi ip:port.
- *      + Tao TcpConnection(sock, ip).
- *      + Gui bat tay sendAuth(m_myName, m_myTcpPort).
- *      + Gan cac callback (onMessageReceived, onFileRecvProgress, v.v.).
- *      + Luu vao m_connections va start().
- * 
- * 3. Xu ly unreadCount khi nhan tin nhan:
- *    - Trong callback onMessageReceived tu TcpConnection:
- *      + Luu ChatMessage vao m_chatHistories[peerKey].
- *      + Neu peerKey != m_currentPartnerKey:
- *        m_unreadCounts[peerKey]++;
- *        Goi onUnreadCountChanged(peerKey, m_unreadCounts[peerKey]);
- *        Goi onNotification("Tin nhan moi tu " + peerName);
- * ============================================================================
- */
+namespace {
 
-ChatManager::ChatManager() {}
+constexpr int kConnectTimeoutMs = 3000;
+
+std::string extractBaseNameUtf8(const std::string& filePath) {
+    const std::size_t pos = filePath.find_last_of("/\\");
+    return (pos == std::string::npos) ? filePath : filePath.substr(pos + 1);
+}
+
+} // namespace
+
+ChatManager::ChatManager() = default;
 
 ChatManager::~ChatManager() {
-    std::lock_guard<std::mutex> lock(m_chatMutex);
-    for (auto& pair : m_connections) {
-        if (pair.second) {
-            pair.second->close();
-            delete pair.second;
-        }
-    }
-    m_connections.clear();
+    closeAllConnections();
 }
 
 void ChatManager::setMyInfo(const std::string& name, int tcpPort) {
+    std::lock_guard<std::mutex> lock(m_chatMutex);
     m_myName = name;
     m_myTcpPort = tcpPort;
+    m_shuttingDown.store(false);
+}
+
+void ChatManager::setDownloadDir(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(m_chatMutex);
+    if (!dir.empty()) {
+        m_downloadDir = dir;
+    }
+}
+
+void ChatManager::setPeerDisplayName(const std::string& peerKey, const std::string& name) {
+    if (peerKey.empty() || name.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(m_chatMutex);
+    m_peerNames[peerKey] = name;
+}
+
+std::string ChatManager::getCurrentPartnerKey() const {
+    std::lock_guard<std::mutex> lock(m_chatMutex);
+    return m_currentPartnerKey;
 }
 
 void ChatManager::selectPartner(const std::string& peerKey) {
-    std::lock_guard<std::mutex> lock(m_chatMutex);
-    m_currentPartnerKey = peerKey;
-    m_unreadCounts[peerKey] = 0;
-    if (onUnreadCountChanged) {
-        onUnreadCountChanged(peerKey, 0);
+    std::function<void(const std::string&, int)> unreadCb;
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        m_currentPartnerKey = peerKey;
+        if (!peerKey.empty()) {
+            m_unreadCounts[peerKey] = 0;
+            unreadCb = onUnreadCountChanged;
+        }
+    }
+    if (unreadCb && !peerKey.empty()) {
+        unreadCb(peerKey, 0);
+    }
+}
+
+bool ChatManager::parsePeerKey(const std::string& peerKey, std::string& outIp, int& outPort) {
+    const std::size_t colonPos = peerKey.rfind(':');
+    if (colonPos == std::string::npos || colonPos == 0 || colonPos + 1 >= peerKey.size()) {
+        return false;
+    }
+    outIp = peerKey.substr(0, colonPos);
+    const std::string portStr = peerKey.substr(colonPos + 1);
+    for (char ch : portStr) {
+        if (!std::isdigit(static_cast<unsigned char>(ch))) {
+            return false;
+        }
+    }
+    try {
+        outPort = std::stoi(portStr);
+    } catch (...) {
+        return false;
+    }
+    return outPort > 0 && outPort <= 65535;
+}
+
+SOCKET ChatManager::connectWithTimeout(const std::string& ip, int port, int timeoutMs) {
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<u_short>(port));
+    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+        return INVALID_SOCKET;
+    }
+
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) {
+        return INVALID_SOCKET;
+    }
+
+    u_long nonBlocking = 1;
+    if (ioctlsocket(sock, FIONBIO, &nonBlocking) == SOCKET_ERROR) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+
+    const int connRes = connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    if (connRes == SOCKET_ERROR) {
+        const int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS) {
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+
+        fd_set writeSet;
+        fd_set exceptSet;
+        FD_ZERO(&writeSet);
+        FD_ZERO(&exceptSet);
+        FD_SET(sock, &writeSet);
+        FD_SET(sock, &exceptSet);
+
+        timeval tv{};
+        tv.tv_sec = timeoutMs / 1000;
+        tv.tv_usec = (timeoutMs % 1000) * 1000;
+
+        const int ready = select(0, nullptr, &writeSet, &exceptSet, &tv);
+        if (ready <= 0 || FD_ISSET(sock, &exceptSet) || !FD_ISSET(sock, &writeSet)) {
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+
+        int soError = 0;
+        int optLen = sizeof(soError);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&soError), &optLen) == SOCKET_ERROR ||
+            soError != 0) {
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+    }
+
+    u_long blocking = 0;
+    if (ioctlsocket(sock, FIONBIO, &blocking) == SOCKET_ERROR) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+
+    return sock;
+}
+
+void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, const std::string& initialPeerKey) {
+    auto sharedPeerKey = std::make_shared<std::string>(initialPeerKey);
+    std::weak_ptr<TcpConnection> weakConn = conn;
+    TcpConnection* rawConn = conn.get();
+
+    conn->onAuthenticated = [this, weakConn, sharedPeerKey](const std::string& name, int port) {
+        if (m_shuttingDown.load()) {
+            return;
+        }
+        auto locked = weakConn.lock();
+        if (!locked) {
+            return;
+        }
+
+        const std::string authKey = locked->getPeerIp() + ":" + std::to_string(port);
+        *sharedPeerKey = authKey;
+
+        std::function<void(const std::string&, const std::string&, int)> authCb;
+        {
+            std::lock_guard<std::mutex> lock(m_chatMutex);
+            m_peerNames[authKey] = name;
+
+            auto pendIt = std::find(m_pendingConnections.begin(), m_pendingConnections.end(), locked);
+            if (pendIt != m_pendingConnections.end()) {
+                m_pendingConnections.erase(pendIt);
+            }
+
+            auto existingIt = m_connections.find(authKey);
+            if (existingIt == m_connections.end() || !existingIt->second || !existingIt->second->isConnected()) {
+                if (existingIt != m_connections.end() && existingIt->second && existingIt->second != locked) {
+                    m_retiredConnections.push_back(existingIt->second);
+                }
+                m_connections[authKey] = locked;
+            } else if (existingIt->second != locked) {
+                // Da co ket noi khac toi cung peerKey; giu ket noi nay trong retired de tiep tuc nhan du lieu neu co
+                m_retiredConnections.push_back(locked);
+            }
+
+            authCb = onPeerAuthenticated;
+        }
+
+        if (authCb) {
+            authCb(authKey, name, port);
+        }
+    };
+
+    conn->onMessageReceived = [this, weakConn, sharedPeerKey](const std::string& text) {
+        if (m_shuttingDown.load()) {
+            return;
+        }
+        auto locked = weakConn.lock();
+        if (!locked) {
+            return;
+        }
+
+        std::string peerKey = *sharedPeerKey;
+        if (peerKey.empty()) {
+            peerKey = locked->getPeerKey();
+        }
+
+        ChatMessage msg;
+        bool shouldNotifyUnread = false;
+        int unreadCount = 0;
+        std::function<void(const std::string&, const ChatMessage&)> msgCb;
+        std::function<void(const std::string&, int)> unreadCb;
+        std::function<void(const std::string&)> noticeCb;
+
+        {
+            std::lock_guard<std::mutex> lock(m_chatMutex);
+            std::string senderName = locked->getPeerName();
+            auto nameIt = m_peerNames.find(peerKey);
+            if (nameIt != m_peerNames.end() && !nameIt->second.empty()) {
+                senderName = nameIt->second;
+            }
+            msg = ChatMessage(senderName, text, false);
+            m_chatHistories[peerKey].push_back(msg);
+
+            if (peerKey != m_currentPartnerKey) {
+                unreadCount = ++m_unreadCounts[peerKey];
+                shouldNotifyUnread = true;
+                unreadCb = onUnreadCountChanged;
+                noticeCb = onNotification;
+            }
+            msgCb = onNewMessageReceived;
+        }
+
+        if (shouldNotifyUnread && unreadCb) {
+            unreadCb(peerKey, unreadCount);
+        }
+        if (shouldNotifyUnread && noticeCb) {
+            noticeCb("Tin nhan moi tu " + msg.sender);
+        }
+        if (msgCb) {
+            msgCb(peerKey, msg);
+        }
+    };
+
+    conn->onFileRecvProgress = [this, weakConn, sharedPeerKey](const std::string& fileName, int percent) {
+        if (m_shuttingDown.load()) {
+            return;
+        }
+        auto locked = weakConn.lock();
+        if (!locked) {
+            return;
+        }
+        std::string peerKey = *sharedPeerKey;
+        if (peerKey.empty()) {
+            peerKey = locked->getPeerKey();
+        }
+        std::function<void(const std::string&, const std::string&, int)> cb;
+        {
+            std::lock_guard<std::mutex> lock(m_chatMutex);
+            cb = onFileReceiveProgress;
+        }
+        if (cb) {
+            cb(peerKey, fileName, percent);
+        }
+    };
+
+    conn->onFileRecvFinished = [this, weakConn, sharedPeerKey](const std::string& fileName, const std::string& savePath) {
+        if (m_shuttingDown.load()) {
+            return;
+        }
+        auto locked = weakConn.lock();
+        if (!locked) {
+            return;
+        }
+        std::string peerKey = *sharedPeerKey;
+        if (peerKey.empty()) {
+            peerKey = locked->getPeerKey();
+        }
+
+        ChatMessage fileMsg;
+        bool shouldNotifyUnread = false;
+        int unreadCount = 0;
+        std::function<void(const std::string&, const ChatMessage&)> msgCb;
+        std::function<void(const std::string&, int)> unreadCb;
+        std::function<void(const std::string&, const std::string&, const std::string&)> recvCb;
+
+        {
+            std::lock_guard<std::mutex> lock(m_chatMutex);
+            std::string senderName = locked->getPeerName();
+            auto nameIt = m_peerNames.find(peerKey);
+            if (nameIt != m_peerNames.end() && !nameIt->second.empty()) {
+                senderName = nameIt->second;
+            }
+            fileMsg = ChatMessage(senderName, "[Da nhan file] " + fileName + " (Luu tai: " + savePath + ")", false);
+            m_chatHistories[peerKey].push_back(fileMsg);
+
+            if (peerKey != m_currentPartnerKey) {
+                unreadCount = ++m_unreadCounts[peerKey];
+                shouldNotifyUnread = true;
+                unreadCb = onUnreadCountChanged;
+            }
+            msgCb = onNewMessageReceived;
+            recvCb = onFileReceived;
+        }
+
+        if (shouldNotifyUnread && unreadCb) {
+            unreadCb(peerKey, unreadCount);
+        }
+        if (recvCb) {
+            recvCb(peerKey, fileName, savePath);
+        }
+        if (msgCb) {
+            msgCb(peerKey, fileMsg);
+        }
+    };
+
+    conn->onFileRecvFailed = [this, weakConn, sharedPeerKey](const std::string& fileName, const std::string& err) {
+        if (m_shuttingDown.load()) {
+            return;
+        }
+        auto locked = weakConn.lock();
+        if (!locked) {
+            return;
+        }
+        std::string peerKey = *sharedPeerKey;
+        if (peerKey.empty()) {
+            peerKey = locked->getPeerKey();
+        }
+        std::function<void(const std::string&, const std::string&, const std::string&)> cb;
+        {
+            std::lock_guard<std::mutex> lock(m_chatMutex);
+            cb = onFileReceiveFailed;
+        }
+        if (cb) {
+            cb(peerKey, fileName, err);
+        }
+    };
+
+    conn->onDisconnected = [this, rawConn, sharedPeerKey]() {
+        if (m_shuttingDown.load()) {
+            return;
+        }
+        const std::string peerKey = *sharedPeerKey;
+        removeConnectionInstance(rawConn, peerKey);
+    };
+}
+
+void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::string& knownPeerKey) {
+    bool notifyDisconnect = false;
+    std::string targetKey = knownPeerKey;
+    std::function<void(const std::string&)> discCb;
+
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+
+        for (auto it = m_pendingConnections.begin(); it != m_pendingConnections.end();) {
+            if (it->get() == connPtr) {
+                it = m_pendingConnections.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        for (auto it = m_retiredConnections.begin(); it != m_retiredConnections.end();) {
+            if (it->get() == connPtr) {
+                it = m_retiredConnections.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        if (!targetKey.empty()) {
+            auto mapIt = m_connections.find(targetKey);
+            if (mapIt != m_connections.end() && mapIt->second.get() == connPtr) {
+                m_connections.erase(mapIt);
+                notifyDisconnect = true;
+            }
+        } else {
+            for (auto it = m_connections.begin(); it != m_connections.end(); ++it) {
+                if (it->second.get() == connPtr) {
+                    targetKey = it->first;
+                    m_connections.erase(it);
+                    notifyDisconnect = true;
+                    break;
+                }
+            }
+        }
+
+        if (notifyDisconnect) {
+            discCb = onPeerDisconnected;
+        }
+    }
+
+    if (notifyDisconnect && discCb && !targetKey.empty()) {
+        discCb(targetKey);
+    }
+}
+
+void ChatManager::handleIncomingConnection(SOCKET clientSock, const std::string& clientIp) {
+    if (clientSock == INVALID_SOCKET) {
+        return;
+    }
+    if (m_shuttingDown.load()) {
+        closesocket(clientSock);
+        return;
+    }
+
+    std::string myName;
+    int myPort = 0;
+    std::string downloadDir;
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        myName = m_myName;
+        myPort = m_myTcpPort;
+        downloadDir = m_downloadDir;
+    }
+
+    auto conn = std::make_shared<TcpConnection>(clientSock, clientIp);
+    conn->setDownloadDir(downloadDir);
+    attachCallbacks(conn, "");
+
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        m_pendingConnections.push_back(conn);
+    }
+
+    conn->start();
+    if (!conn->sendAuth(myName, myPort)) {
+        removeConnectionInstance(conn.get(), "");
+        conn->close();
     }
 }
 
 TcpConnection* ChatManager::getOrCreateConnection(const std::string& ip, int port) {
-    // TODO: Mai Huu Tri se hien thuc kiem tra va ket noi toi peer tai day
-    return nullptr;
+    if (ip.empty() || port <= 0 || port > 65535 || m_shuttingDown.load()) {
+        return nullptr;
+    }
+
+    const std::string peerKey = ip + ":" + std::to_string(port);
+    std::string myName;
+    int myPort = 0;
+    std::string downloadDir;
+
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        auto it = m_connections.find(peerKey);
+        if (it != m_connections.end() && it->second && it->second->isConnected()) {
+            return it->second.get();
+        }
+        myName = m_myName;
+        myPort = m_myTcpPort;
+        downloadDir = m_downloadDir;
+    }
+
+    const SOCKET sock = connectWithTimeout(ip, port, kConnectTimeoutMs);
+    if (sock == INVALID_SOCKET) {
+        return nullptr;
+    }
+
+    auto newConn = std::make_shared<TcpConnection>(sock, ip, port);
+    newConn->setDownloadDir(downloadDir);
+    attachCallbacks(newConn, peerKey);
+
+    std::shared_ptr<TcpConnection> activeConn;
+    bool needCloseNew = false;
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        if (m_shuttingDown.load()) {
+            needCloseNew = true;
+        } else {
+            auto it = m_connections.find(peerKey);
+            if (it != m_connections.end() && it->second && it->second->isConnected()) {
+                activeConn = it->second;
+                needCloseNew = true;
+            } else {
+                if (it != m_connections.end() && it->second) {
+                    m_retiredConnections.push_back(it->second);
+                }
+                m_connections[peerKey] = newConn;
+                activeConn = newConn;
+            }
+        }
+    }
+
+    if (needCloseNew) {
+        newConn->close();
+        return activeConn.get();
+    }
+
+    newConn->start();
+    if (!newConn->sendAuth(myName, myPort)) {
+        removeConnectionInstance(newConn.get(), peerKey);
+        newConn->close();
+        return nullptr;
+    }
+
+    return newConn.get();
 }
 
 bool ChatManager::sendMessage(const std::string& text) {
-    // TODO: Mai Huu Tri se hien thuc gui tin nhan toi ban chat hien tai tai day
+    std::string partnerKey;
+    std::string myName;
+    std::shared_ptr<TcpConnection> conn;
+
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        partnerKey = m_currentPartnerKey;
+        myName = m_myName;
+        auto it = m_connections.find(partnerKey);
+        if (it != m_connections.end() && it->second && it->second->isConnected()) {
+            conn = it->second;
+        }
+    }
+
+    if (partnerKey.empty()) {
+        return false;
+    }
+
+    if (!conn) {
+        std::string ip;
+        int port = 0;
+        if (!parsePeerKey(partnerKey, ip, port)) {
+            return false;
+        }
+        if (!getOrCreateConnection(ip, port)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        auto it = m_connections.find(partnerKey);
+        if (it == m_connections.end() || !it->second || !it->second->isConnected()) {
+            return false;
+        }
+        conn = it->second;
+    }
+
+    if (!conn->sendMsg(text)) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        m_chatHistories[partnerKey].emplace_back(myName, text, true);
+    }
     return true;
 }
 
 void ChatManager::sendFile(const std::string& filePath,
                            std::function<void(int percent)> onProgress,
                            std::function<void(bool success, const std::string& err)> onFinished) {
-    // TODO: Mai Huu Tri se hien thuc goi sendFileAsync qua TcpConnection tai day
+    std::string partnerKey;
+    std::string myName;
+    std::shared_ptr<TcpConnection> conn;
+
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        partnerKey = m_currentPartnerKey;
+        myName = m_myName;
+        auto it = m_connections.find(partnerKey);
+        if (it != m_connections.end() && it->second && it->second->isConnected()) {
+            conn = it->second;
+        }
+    }
+
+    if (partnerKey.empty()) {
+        if (onFinished) {
+            onFinished(false, "Chua chon nguoi nhan");
+        }
+        return;
+    }
+
+    if (!conn) {
+        std::string ip;
+        int port = 0;
+        if (!parsePeerKey(partnerKey, ip, port) || !getOrCreateConnection(ip, port)) {
+            if (onFinished) {
+                onFinished(false, "Khong the ket noi TCP toi nguoi nhan");
+            }
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        auto it = m_connections.find(partnerKey);
+        if (it != m_connections.end() && it->second && it->second->isConnected()) {
+            conn = it->second;
+        }
+    }
+
+    if (!conn) {
+        if (onFinished) {
+            onFinished(false, "Mat ket noi voi nguoi nhan");
+        }
+        return;
+    }
+
+    const std::string fileName = extractBaseNameUtf8(filePath);
+    conn->sendFileAsync(
+        filePath,
+        std::move(onProgress),
+        [this, conn, partnerKey, myName, fileName, onFinished](bool success, const std::string& err) {
+            if (success && !m_shuttingDown.load()) {
+                std::lock_guard<std::mutex> lock(m_chatMutex);
+                m_chatHistories[partnerKey].emplace_back(myName, "[File dinh kem] " + fileName, true);
+            }
+            if (onFinished) {
+                onFinished(success, err);
+            }
+        });
 }
 
-std::vector<ChatMessage> ChatManager::getHistory(const std::string& peerKey) {
+std::vector<ChatMessage> ChatManager::getHistory(const std::string& peerKey) const {
     std::lock_guard<std::mutex> lock(m_chatMutex);
     auto it = m_chatHistories.find(peerKey);
     if (it != m_chatHistories.end()) {
@@ -84,7 +615,7 @@ std::vector<ChatMessage> ChatManager::getHistory(const std::string& peerKey) {
     return {};
 }
 
-int ChatManager::getUnreadCount(const std::string& peerKey) {
+int ChatManager::getUnreadCount(const std::string& peerKey) const {
     std::lock_guard<std::mutex> lock(m_chatMutex);
     auto it = m_unreadCounts.find(peerKey);
     if (it != m_unreadCounts.end()) {
@@ -93,3 +624,64 @@ int ChatManager::getUnreadCount(const std::string& peerKey) {
     return 0;
 }
 
+bool ChatManager::isPeerConnected(const std::string& peerKey) const {
+    std::lock_guard<std::mutex> lock(m_chatMutex);
+    auto it = m_connections.find(peerKey);
+    return it != m_connections.end() && it->second && it->second->isConnected();
+}
+
+void ChatManager::disconnectPeer(const std::string& peerKey) {
+    std::shared_ptr<TcpConnection> conn;
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        auto it = m_connections.find(peerKey);
+        if (it != m_connections.end()) {
+            conn = it->second;
+            m_connections.erase(it);
+        }
+    }
+    if (conn) {
+        conn->sendBye();
+        conn->close();
+    }
+}
+
+void ChatManager::closeAllConnections() {
+    m_shuttingDown.store(true);
+    std::vector<std::shared_ptr<TcpConnection>> toClose;
+    {
+        std::lock_guard<std::mutex> lock(m_chatMutex);
+        for (auto& pair : m_connections) {
+            if (pair.second) {
+                toClose.push_back(pair.second);
+            }
+        }
+        for (auto& conn : m_pendingConnections) {
+            if (conn) {
+                toClose.push_back(conn);
+            }
+        }
+        for (auto& conn : m_retiredConnections) {
+            if (conn) {
+                toClose.push_back(conn);
+            }
+        }
+        m_connections.clear();
+        m_pendingConnections.clear();
+        m_retiredConnections.clear();
+    }
+
+    for (auto& conn : toClose) {
+        conn->sendBye();
+        conn->close();
+    }
+}
+
+void ChatManager::clearAllData() {
+    closeAllConnections();
+    std::lock_guard<std::mutex> lock(m_chatMutex);
+    m_currentPartnerKey.clear();
+    m_peerNames.clear();
+    m_chatHistories.clear();
+    m_unreadCounts.clear();
+}

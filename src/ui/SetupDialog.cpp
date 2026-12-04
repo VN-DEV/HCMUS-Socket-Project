@@ -228,6 +228,10 @@ void SetupDialog::onJoinClicked() {
         QMessageBox::warning(this, "Thông báo", "Vui lòng nhập tên hiển thị của bạn!");
         return;
     }
+    if (name.contains('|')) {
+        QMessageBox::warning(this, "Thông báo", "Tên hiển thị không được chứa ký tự '|'!");
+        return;
+    }
 
     int port = m_portSpinBox->value();
     if (!isPortAvailable(port)) {
