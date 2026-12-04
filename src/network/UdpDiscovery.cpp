@@ -51,7 +51,14 @@ UdpDiscovery::~UdpDiscovery() {
 }
 
 void UdpDiscovery::setStatus(const std::string& newStatus) {
-    m_myStatus = newStatus;
+    {
+        std::lock_guard<std::mutex> lock(m_infoMutex);
+        m_myStatus = newStatus;
+    }
+    // Phat thong bao broadcast tuc thoi khi nguoi dung thay doi trang thai Online/Away
+    if (m_running.load()) {
+        sendPresencePacket();
+    }
 }
 
 std::vector<Peer> UdpDiscovery::getOnlinePeers() {
@@ -64,27 +71,44 @@ std::vector<Peer> UdpDiscovery::getOnlinePeers() {
 }
 
 bool UdpDiscovery::start(const std::string& myName, int myTcpPort, const std::string& status, int udpPort) {
+    if (m_running.load()) {
+        stop();
+    }
 
-    m_myName = myName;
-    m_myTcpPort = myTcpPort;
-    m_myStatus = status;
-    m_udpPort = udpPort;
+    {
+        std::lock_guard<std::mutex> lock(m_infoMutex);
+        m_myName = myName;
+        m_myTcpPort = myTcpPort;
+        m_myStatus = status;
+        m_udpPort = udpPort;
+    }
 
-    m_sendSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    m_recvSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET sendSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET recvSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sendSock == INVALID_SOCKET || recvSock == INVALID_SOCKET) {
+        if (sendSock != INVALID_SOCKET) closesocket(sendSock);
+        if (recvSock != INVALID_SOCKET) closesocket(recvSock);
+        return false;
+    }
 
-    BOOL bOpt = true;
-    setsockopt(m_sendSocket, SOL_SOCKET, SO_BROADCAST, (const char*)&bOpt, sizeof(bOpt));
-    BOOL rOpt = true;
-    setsockopt(m_recvSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&rOpt, sizeof(rOpt));
+    BOOL bOpt = TRUE;
+    setsockopt(sendSock, SOL_SOCKET, SO_BROADCAST, (const char*)&bOpt, sizeof(bOpt));
+    BOOL rOpt = TRUE;
+    setsockopt(recvSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&rOpt, sizeof(rOpt));
 
-    sockaddr_in recvAddr;
+    sockaddr_in recvAddr{};
     recvAddr.sin_family = AF_INET;
-    recvAddr.sin_port = htons(m_udpPort);
+    recvAddr.sin_port = htons(static_cast<u_short>(udpPort));
     recvAddr.sin_addr.s_addr = INADDR_ANY;
-    bind(m_recvSocket, (sockaddr*)&recvAddr, sizeof(recvAddr));
+    if (bind(recvSock, (sockaddr*)&recvAddr, sizeof(recvAddr)) == SOCKET_ERROR) {
+        closesocket(sendSock);
+        closesocket(recvSock);
+        return false;
+    }
 
-    m_running = true;
+    m_sendSocket.store(sendSock);
+    m_recvSocket.store(recvSock);
+    m_running.store(true);
 
     m_broadcastThread = std::thread(&UdpDiscovery::broadcastLoop, this);
     m_listenThread = std::thread(&UdpDiscovery::listenLoop, this);
@@ -94,16 +118,21 @@ bool UdpDiscovery::start(const std::string& myName, int myTcpPort, const std::st
 }
 
 void UdpDiscovery::stop() {
-    m_running = false;
+    m_running.store(false);
+    m_cv.notify_all();
 
-    // TODO: Nguyễn Mạnh Trí sẽ hiện thực đóng socket và join các luồng tại đây
-    if (m_sendSocket != INVALID_SOCKET) {
-        closesocket(m_sendSocket);
-        m_sendSocket = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        SOCKET s = m_sendSocket.exchange(INVALID_SOCKET);
+        if (s != INVALID_SOCKET) {
+            closesocket(s);
+        }
     }
-    if (m_recvSocket != INVALID_SOCKET) {
-        closesocket(m_recvSocket);
-        m_recvSocket = INVALID_SOCKET;
+    {
+        SOCKET r = m_recvSocket.exchange(INVALID_SOCKET);
+        if (r != INVALID_SOCKET) {
+            closesocket(r);
+        }
     }
 
     if (m_broadcastThread.joinable()) m_broadcastThread.join();
@@ -127,6 +156,7 @@ std::vector<std::string> UdpDiscovery::getBroadcastAddresses() {
             int numIf = bytesReturned / sizeof(INTERFACE_INFO);
             for (int i = 0; i < numIf; ++i) {
                 if (!(ifList[i].iiFlags & IFF_UP)) continue;
+                if (ifList[i].iiFlags & IFF_LOOPBACK) continue;
                 sockaddr_in* pAddr = (sockaddr_in*)&(ifList[i].iiAddress);
                 sockaddr_in* pMask = (sockaddr_in*)&(ifList[i].iiNetmask);
                 u_long ip = pAddr->sin_addr.s_addr;
@@ -137,9 +167,8 @@ std::vector<std::string> UdpDiscovery::getBroadcastAddresses() {
                 char bcastStr[32];
                 if (inet_ntop(AF_INET, &bcastAddr, bcastStr, sizeof(bcastStr))) {
                     std::string str(bcastStr);
-                    if (str != "127.255.255.255") {
-                        hasNonLoopback = true;
-                    }
+                    if (str == "127.255.255.255") continue;
+                    hasNonLoopback = true;
                     if (std::find(bcastAddrs.begin(), bcastAddrs.end(), str) == bcastAddrs.end()) {
                         bcastAddrs.push_back(str);
                     }
@@ -149,6 +178,7 @@ std::vector<std::string> UdpDiscovery::getBroadcastAddresses() {
         closesocket(s);
     }
     if (!hasNonLoopback) {
+        bcastAddrs.push_back("127.255.255.255");
         bcastAddrs.push_back("127.0.0.1");
     }
     return bcastAddrs;
@@ -179,28 +209,54 @@ bool UdpDiscovery::isLocalAddress(const std::string& ip) {
     return false;
 }
 
+void UdpDiscovery::sendPresencePacket() {
+    std::string myName, myStatus;
+    int myTcpPort = 0;
+    int udpPort = 9999;
+    {
+        std::lock_guard<std::mutex> lock(m_infoMutex);
+        myName = m_myName;
+        myStatus = m_myStatus;
+        myTcpPort = m_myTcpPort;
+        udpPort = m_udpPort;
+    }
+
+    std::string packet = Protocol::buildUdpHello(myName, myTcpPort, myStatus);
+    auto bcastAddrs = getBroadcastAddresses();
+
+    std::lock_guard<std::mutex> sendLock(m_sendMutex);
+    SOCKET sendSock = m_sendSocket.load();
+    if (sendSock == INVALID_SOCKET || !m_running.load()) {
+        return;
+    }
+    for (const auto& bcastIp : bcastAddrs) {
+        sockaddr_in broadcastAddr{};
+        broadcastAddr.sin_family = AF_INET;
+        broadcastAddr.sin_port = htons(static_cast<u_short>(udpPort));
+        broadcastAddr.sin_addr.s_addr = inet_addr(bcastIp.c_str());
+        sendto(sendSock, packet.c_str(), (int)packet.length(), 0, (sockaddr*)&broadcastAddr, sizeof(broadcastAddr));
+    }
+}
+
 void UdpDiscovery::broadcastLoop() {
-    while (m_running == true) {
-        std::string packet = Protocol::buildUdpHello(m_myName, m_myTcpPort, m_myStatus);
-        auto bcastAddrs = getBroadcastAddresses();
-        for (const auto& bcastIp : bcastAddrs) {
-            sockaddr_in broadcastAddr;
-            broadcastAddr.sin_family = AF_INET;
-            broadcastAddr.sin_port = htons(m_udpPort);
-            broadcastAddr.sin_addr.s_addr = inet_addr(bcastIp.c_str());
-            sendto(m_sendSocket, packet.c_str(), (int)packet.length(), 0, (sockaddr*)&broadcastAddr, sizeof(broadcastAddr));
-        }
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+    while (m_running.load()) {
+        sendPresencePacket();
+        std::unique_lock<std::mutex> cvLock(m_cvMutex);
+        m_cv.wait_for(cvLock, std::chrono::seconds(2), [this]() { return !m_running.load(); });
     }
 }
 
 void UdpDiscovery::listenLoop() {
-    while (m_running == true) {
+    while (m_running.load()) {
+        SOCKET recvSock = m_recvSocket.load();
+        if (recvSock == INVALID_SOCKET) {
+            break;
+        }
         char buffer[1024];
-        sockaddr_in senderAddr;
+        sockaddr_in senderAddr{};
         int senderLen = sizeof(senderAddr);
 
-        int bytesRecv = recvfrom(m_recvSocket, buffer, sizeof(buffer) - 1, 0, (sockaddr*)&senderAddr, &senderLen);
+        int bytesRecv = recvfrom(recvSock, buffer, sizeof(buffer) - 1, 0, (sockaddr*)&senderAddr, &senderLen);
         if (bytesRecv <= 0) {
             break;
         }
@@ -214,8 +270,14 @@ void UdpDiscovery::listenLoop() {
             continue;
         }
 
+        int myTcpPort = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_infoMutex);
+            myTcpPort = m_myTcpPort;
+        }
+
         // Chi bo qua neu goi tin den tu chinh may nay VA trung cong TCP cua minh
-        if (isLocalAddress(senderIp) && peerTcpPort == m_myTcpPort) {
+        if (isLocalAddress(senderIp) && peerTcpPort == myTcpPort) {
             continue;
         }
 
@@ -226,29 +288,30 @@ void UdpDiscovery::listenLoop() {
             peer.ip = senderIp;
             peer.tcpPort = peerTcpPort;
             peer.status = peerStatus;
-            peer.lastSeen = std::chrono::steady_clock::now(); // Cap nhat moc thoi gian nhan goi
-            m_peers[peer.key()] = peer; // peer.key() la "IP:Port"
+            peer.lastSeen = std::chrono::steady_clock::now();
+            m_peers[peer.key()] = peer;
         }
     }
 }
 
 void UdpDiscovery::timeoutLoop() {
-    // TODO: Nguyễn Mạnh Trí sẽ hiện thực vòng lặp kiểm tra timeout 10 giây xóa peer tại đây
-   
-    while (m_running == true){
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    while (m_running.load()) {
+        {
+            std::unique_lock<std::mutex> cvLock(m_cvMutex);
+            m_cv.wait_for(cvLock, std::chrono::seconds(1), [this]() { return !m_running.load(); });
+        }
+        if (!m_running.load()) {
+            break;
+        }
         auto now = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(m_peersMutex);
-        for (auto it = m_peers.begin(); it != m_peers.end(); ){
+        for (auto it = m_peers.begin(); it != m_peers.end(); ) {
             auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - it->second.lastSeen).count();
-            if (elapsed > 10){
+            if (elapsed > 10) {
                 it = m_peers.erase(it);
             } else {
                 ++it;
             }
         }
     }
-    
-
-
 }

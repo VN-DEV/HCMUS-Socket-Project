@@ -193,12 +193,15 @@ bool SetupDialog::isPortAvailable(int port) {
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == INVALID_SOCKET) return false;
 
-    sockaddr_in addr;
+    BOOL exclusive = TRUE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+
+    sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
+    addr.sin_port = htons(static_cast<u_short>(port));
     addr.sin_addr.s_addr = INADDR_ANY;
 
-    int res = bind(s, (sockaddr*)&addr, sizeof(addr));
+    int res = bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
     closesocket(s);
     return (res != SOCKET_ERROR);
 }

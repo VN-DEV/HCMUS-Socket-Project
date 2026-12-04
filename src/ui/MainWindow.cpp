@@ -162,7 +162,8 @@ void MainWindow::onRefreshPeerList() {
 
     for (int i = m_peerListWidget->count() - 1; i >= 0; --i) {
         const QString itemKey = m_peerListWidget->item(i)->data(Qt::UserRole).toString();
-        if (activeKeys.find(itemKey) == activeKeys.end()) {
+        if (activeKeys.find(itemKey) == activeKeys.end() &&
+            !m_chatManager.isPeerConnected(itemKey.toUtf8().toStdString())) {
             removePeer(itemKey);
         }
     }

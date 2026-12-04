@@ -7,6 +7,7 @@
 #include <map>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include "models/Peer.h"
 
@@ -55,17 +56,22 @@ private:
     // Tiện ích mạng phát hiện IP và địa chỉ Broadcast mạng LAN
     std::vector<std::string> getBroadcastAddresses();
     bool isLocalAddress(const std::string& ip);
+    void sendPresencePacket();
 
-    // Thông tin của bản thân
+    // Thông tin của bản thân (được bảo vệ bởi m_infoMutex)
     std::string m_myName;
     int m_myTcpPort = 0;
     std::string m_myStatus = "online";
     int m_udpPort = 9999;
+    mutable std::mutex m_infoMutex;
 
     // Sockets và cờ trạng thái
-    SOCKET m_sendSocket = INVALID_SOCKET;
-    SOCKET m_recvSocket = INVALID_SOCKET;
+    std::atomic<SOCKET> m_sendSocket{INVALID_SOCKET};
+    std::atomic<SOCKET> m_recvSocket{INVALID_SOCKET};
     std::atomic<bool> m_running{false};
+    std::mutex m_sendMutex;
+    std::mutex m_cvMutex;
+    std::condition_variable m_cv;
 
     // Các luồng chạy song song
     std::thread m_broadcastThread;

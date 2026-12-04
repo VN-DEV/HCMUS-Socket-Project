@@ -160,11 +160,11 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
         }
 
         const std::string authKey = locked->getPeerIp() + ":" + std::to_string(port);
-        *sharedPeerKey = authKey;
 
         std::function<void(const std::string&, const std::string&, int)> authCb;
         {
             std::lock_guard<std::mutex> lock(m_chatMutex);
+            *sharedPeerKey = authKey;
             m_peerNames[authKey] = name;
 
             auto pendIt = std::find(m_pendingConnections.begin(), m_pendingConnections.end(), locked);
@@ -200,12 +200,8 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
             return;
         }
 
-        std::string peerKey = *sharedPeerKey;
-        if (peerKey.empty()) {
-            peerKey = locked->getPeerKey();
-        }
-
         ChatMessage msg;
+        std::string peerKey;
         bool shouldNotifyUnread = false;
         int unreadCount = 0;
         std::function<void(const std::string&, const ChatMessage&)> msgCb;
@@ -214,6 +210,10 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
 
         {
             std::lock_guard<std::mutex> lock(m_chatMutex);
+            peerKey = *sharedPeerKey;
+            if (peerKey.empty()) {
+                peerKey = locked->getPeerKey();
+            }
             std::string senderName = locked->getPeerName();
             auto nameIt = m_peerNames.find(peerKey);
             if (nameIt != m_peerNames.end() && !nameIt->second.empty()) {
@@ -250,13 +250,14 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
         if (!locked) {
             return;
         }
-        std::string peerKey = *sharedPeerKey;
-        if (peerKey.empty()) {
-            peerKey = locked->getPeerKey();
-        }
+        std::string peerKey;
         std::function<void(const std::string&, const std::string&, int)> cb;
         {
             std::lock_guard<std::mutex> lock(m_chatMutex);
+            peerKey = *sharedPeerKey;
+            if (peerKey.empty()) {
+                peerKey = locked->getPeerKey();
+            }
             cb = onFileReceiveProgress;
         }
         if (cb) {
@@ -272,11 +273,7 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
         if (!locked) {
             return;
         }
-        std::string peerKey = *sharedPeerKey;
-        if (peerKey.empty()) {
-            peerKey = locked->getPeerKey();
-        }
-
+        std::string peerKey;
         ChatMessage fileMsg;
         bool shouldNotifyUnread = false;
         int unreadCount = 0;
@@ -286,6 +283,10 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
 
         {
             std::lock_guard<std::mutex> lock(m_chatMutex);
+            peerKey = *sharedPeerKey;
+            if (peerKey.empty()) {
+                peerKey = locked->getPeerKey();
+            }
             std::string senderName = locked->getPeerName();
             auto nameIt = m_peerNames.find(peerKey);
             if (nameIt != m_peerNames.end() && !nameIt->second.empty()) {
@@ -322,13 +323,14 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
         if (!locked) {
             return;
         }
-        std::string peerKey = *sharedPeerKey;
-        if (peerKey.empty()) {
-            peerKey = locked->getPeerKey();
-        }
+        std::string peerKey;
         std::function<void(const std::string&, const std::string&, const std::string&)> cb;
         {
             std::lock_guard<std::mutex> lock(m_chatMutex);
+            peerKey = *sharedPeerKey;
+            if (peerKey.empty()) {
+                peerKey = locked->getPeerKey();
+            }
             cb = onFileReceiveFailed;
         }
         if (cb) {
@@ -340,7 +342,11 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
         if (m_shuttingDown.load()) {
             return;
         }
-        const std::string peerKey = *sharedPeerKey;
+        std::string peerKey;
+        {
+            std::lock_guard<std::mutex> lock(m_chatMutex);
+            peerKey = *sharedPeerKey;
+        }
         removeConnectionInstance(rawConn, peerKey);
     };
 }
@@ -349,12 +355,14 @@ void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::st
     bool notifyDisconnect = false;
     std::string targetKey = knownPeerKey;
     std::function<void(const std::string&)> discCb;
+    std::vector<std::shared_ptr<TcpConnection>> removedConns;
 
     {
         std::lock_guard<std::mutex> lock(m_chatMutex);
 
         for (auto it = m_pendingConnections.begin(); it != m_pendingConnections.end();) {
             if (it->get() == connPtr) {
+                removedConns.push_back(std::move(*it));
                 it = m_pendingConnections.erase(it);
             } else {
                 ++it;
@@ -363,6 +371,7 @@ void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::st
 
         for (auto it = m_retiredConnections.begin(); it != m_retiredConnections.end();) {
             if (it->get() == connPtr) {
+                removedConns.push_back(std::move(*it));
                 it = m_retiredConnections.erase(it);
             } else {
                 ++it;
@@ -372,6 +381,7 @@ void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::st
         if (!targetKey.empty()) {
             auto mapIt = m_connections.find(targetKey);
             if (mapIt != m_connections.end() && mapIt->second.get() == connPtr) {
+                removedConns.push_back(std::move(mapIt->second));
                 m_connections.erase(mapIt);
                 notifyDisconnect = true;
             }
@@ -379,6 +389,7 @@ void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::st
             for (auto it = m_connections.begin(); it != m_connections.end(); ++it) {
                 if (it->second.get() == connPtr) {
                     targetKey = it->first;
+                    removedConns.push_back(std::move(it->second));
                     m_connections.erase(it);
                     notifyDisconnect = true;
                     break;
@@ -390,6 +401,9 @@ void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::st
             discCb = onPeerDisconnected;
         }
     }
+
+    // Giai phong shared_ptr ngoai m_chatMutex de tranh deadlock neu ~TcpConnection() join worker thread
+    removedConns.clear();
 
     if (notifyDisconnect && discCb && !targetKey.empty()) {
         discCb(targetKey);

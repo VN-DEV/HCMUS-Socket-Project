@@ -53,16 +53,29 @@ std::string buildUdpHello(const std::string& name, int tcpPort, const std::strin
 
 bool parseUdpHello(const std::string& packet, std::string& outName, int& outPort, std::string& outStatus) {
     auto parts = split(packet, '|');
-    if (parts.size() < 4 || parts[0] != "HELLO") {
+    if (parts.size() < 4 || parts[0] != "HELLO" || parts[1].empty()) {
         return false;
     }
-    outName = parts[1];
+    int port = 0;
     try {
-        outPort = std::stoi(parts[2]);
+        std::size_t idx = 0;
+        port = std::stoi(parts[2], &idx);
+        if (idx != parts[2].size() || port < 1 || port > 65535) {
+            return false;
+        }
     } catch (...) {
         return false;
     }
-    outStatus = parts[3];
+    std::string status = parts[3];
+    while (!status.empty() && (status.back() == '\r' || status.back() == '\n')) {
+        status.pop_back();
+    }
+    if (status.empty()) {
+        return false;
+    }
+    outName = parts[1];
+    outPort = port;
+    outStatus = status;
     return true;
 }
 
