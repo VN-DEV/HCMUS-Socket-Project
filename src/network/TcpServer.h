@@ -6,6 +6,7 @@
 #include <thread>
 #include <atomic>
 #include <functional>
+#include <mutex>
 
 /*
  * ============================================================================
@@ -36,17 +37,18 @@ public:
     void stop();
 
     // Lấy số cổng TCP thực tế đang lắng nghe
-    int getPort() const { return m_listeningPort; }
+    int getPort() const { return m_listeningPort.load(); }
 
-    // Callback thông báo lên hệ thống khi có kết nối mới từ một peer
+    // Callback nhận quyền sở hữu clientSock; bên nhận phải đóng socket này.
     std::function<void(SOCKET clientSock, const std::string& clientIp)> onNewConnection;
 
 private:
     // Luồng đón kết nối TCP (TCP Acceptor Thread)
     void acceptLoop();
 
-    SOCKET m_serverSock = INVALID_SOCKET;
-    int m_listeningPort = 0;
+    std::atomic<SOCKET> m_serverSock{INVALID_SOCKET};
+    std::atomic<int> m_listeningPort{0};
     std::atomic<bool> m_running{false};
     std::thread m_acceptThread;
+    std::mutex m_lifecycleMutex;
 };

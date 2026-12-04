@@ -3,43 +3,150 @@
 #include <iostream>
 #include <fstream>
 #include <vector>
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <system_error>
 
-/*
- * ============================================================================
- * FILE: src/network/TcpConnection.cpp
- * NGUOI PHU TRACH: Do Duy Truong (Chat & Ket noi) & Mai Huu Tri (Truyen File)
- * 
- * HUONG DAN HIEN THUC CHI TIET:
- * 
- * 1. Ham sendAuth(myName, myTcpPort) [Do Duy Truong]:
- *    - Goi Protocol::buildTcpAuth(myName, myTcpPort).
- *    - Khoa sendMutex va goi send().
- * 
- * 2. Ham sendMsg(text) [Do Duy Truong]:
- *    - Goi Protocol::buildTcpMsg(text).
- *    - Khoa sendMutex va goi send().
- * 
- * 3. Ham receiverLoop() [Do Duy Truong]:
- *    - Vong lap doc tu socket:
- *      + Doc lenh truoc dau '|' (AUTH, MSG, FILE, BYE).
- *      + Neu AUTH: Doc ten va port, cap nhat m_peerName, goi onAuthenticated.
- *      + Neu MSG: Doc do dai len, lap recv() doc du len byte, goi onMessageReceived.
- *      + Neu FILE [Mai Huu Tri]: Doc ten file va filesize, mo file downloads/<filename>,
- *        lap doc cac chunk 64KB ghi vao file, goi onFileRecvProgress va onFileRecvFinished.
- *      + Neu BYE hoac recv() tra ve <= 0: Dong ket noi, goi onDisconnected.
- * 
- * 4. Ham sendFileAsync(...) & sendFileWorker(...) [Mai Huu Tri]:
- *    - Tao thread chay sendFileWorker.
- *    - sendFileWorker: Mo file binary, lay fileSize, gui Protocol::buildTcpFileHeader().
- *    - Vong lap doc file theo chunk 64KB, khoa sendMutex va send() tung chunk.
- *    - Tinh percent = (sentBytes * 100) / fileSize va goi onProgress(percent).
- *    - Gui xong goi onFinished(true, "").
- * ============================================================================
- */
+namespace {
 
-TcpConnection::TcpConnection(SOCKET sock, const std::string& peerIp)
-    : m_sock(sock), m_peerIp(peerIp) {
-    m_connected = (m_sock != INVALID_SOCKET);
+constexpr std::size_t kMaxHeaderFieldSize = 4096;
+constexpr std::uint64_t kMaxMessageSize = 16 * 1024 * 1024;
+constexpr std::size_t kFileChunkSize = 64 * 1024;
+
+bool receiveExact(SOCKET sock, char* buffer, std::size_t size) {
+    std::size_t received = 0;
+    while (received < size) {
+        const int amount = static_cast<int>(std::min<std::size_t>(
+            size - received, static_cast<std::size_t>((std::numeric_limits<int>::max)())));
+        const int result = recv(sock, buffer + received, amount, 0);
+        if (result <= 0) {
+            return false;
+        }
+        received += static_cast<std::size_t>(result);
+    }
+    return true;
+}
+
+bool receiveField(SOCKET sock, std::string& field, std::size_t maxSize) {
+    field.clear();
+    while (true) {
+        char byte = '\0';
+        if (!receiveExact(sock, &byte, 1)) {
+            return false;
+        }
+        if (byte == '|') {
+            return true;
+        }
+        if (field.size() == maxSize) {
+            return false;
+        }
+        field.push_back(byte);
+    }
+}
+
+bool parseUnsigned(const std::string& text, std::uint64_t& value) {
+    if (text.empty()) {
+        return false;
+    }
+    const char* begin = text.data();
+    const char* end = begin + text.size();
+    const auto result = std::from_chars(begin, end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+bool sendAllRaw(SOCKET sock, const char* data, std::size_t size) {
+    std::size_t sent = 0;
+    while (sent < size) {
+        const int amount = static_cast<int>(std::min<std::size_t>(
+            size - sent, static_cast<std::size_t>((std::numeric_limits<int>::max)())));
+        const int result = send(sock, data + sent, amount, 0);
+        if (result == SOCKET_ERROR || result == 0) {
+            return false;
+        }
+        sent += static_cast<std::size_t>(result);
+    }
+    return true;
+}
+
+bool sendAll(SOCKET sock, const std::string& bytes) {
+    return sendAllRaw(sock, bytes.data(), bytes.size());
+}
+
+std::filesystem::path utf8ToPath(const std::string& utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int wideLen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (wideLen <= 0) {
+        return std::filesystem::path(utf8);
+    }
+    std::wstring wide(static_cast<std::size_t>(wideLen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), wideLen);
+    return std::filesystem::path(wide);
+}
+
+std::string pathToUtf8(const std::filesystem::path& p) {
+    const std::wstring wide = p.wstring();
+    if (wide.empty()) {
+        return {};
+    }
+    const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0) {
+        return p.string();
+    }
+    std::string utf8(static_cast<std::size_t>(utf8Len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), utf8.data(), utf8Len, nullptr, nullptr);
+    return utf8;
+}
+
+std::string sanitizeFileName(const std::string& rawName) {
+    const std::size_t pos = rawName.find_last_of("/\\");
+    std::string name = (pos == std::string::npos) ? rawName : rawName.substr(pos + 1);
+    for (char& ch : name) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if (uc < 32 || ch == '<' || ch == '>' || ch == ':' || ch == '"' ||
+            ch == '/' || ch == '\\' || ch == '|' || ch == '?' || ch == '*') {
+            ch = '_';
+        }
+    }
+    while (!name.empty() && (name.back() == ' ' || name.back() == '.')) {
+        if (name == "." || name == "..") {
+            name.clear();
+            break;
+        }
+        name.pop_back();
+    }
+    if (name.empty() || name == "." || name == "..") {
+        return "received_file";
+    }
+    return name;
+}
+
+std::filesystem::path buildUniqueTargetPath(const std::filesystem::path& dir,
+                                            const std::string& fileName,
+                                            const std::string& extraSuffix = "") {
+    const std::filesystem::path baseName = utf8ToPath(fileName);
+    const std::filesystem::path stem = baseName.stem();
+    const std::filesystem::path ext = baseName.extension();
+
+    std::filesystem::path candidate = dir / utf8ToPath(fileName + extraSuffix);
+    std::error_code ec;
+    int counter = 1;
+    while (std::filesystem::exists(candidate, ec)) {
+        const std::string numbered = pathToUtf8(stem) + " (" + std::to_string(counter++) + ")" + pathToUtf8(ext) + extraSuffix;
+        candidate = dir / utf8ToPath(numbered);
+    }
+    return candidate;
+}
+
+} // namespace
+
+TcpConnection::TcpConnection(SOCKET sock, const std::string& peerIp, int peerPort)
+    : m_sock(sock), m_peerIp(peerIp), m_peerPort(peerPort) {
+    m_connected.store(sock != INVALID_SOCKET);
 }
 
 TcpConnection::~TcpConnection() {
@@ -47,48 +154,574 @@ TcpConnection::~TcpConnection() {
 }
 
 void TcpConnection::start() {
-    if (m_sock == INVALID_SOCKET) return;
-    m_recvThread = std::thread(&TcpConnection::receiverLoop, this);
+    if (m_sock.load() == INVALID_SOCKET || !m_connected.load() || m_closing.load()) {
+        return;
+    }
+    bool expected = false;
+    if (!m_started.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(m_recvThreadMutex);
+    try {
+        m_recvThread = std::thread(&TcpConnection::receiverLoop, this);
+    } catch (const std::system_error& error) {
+        m_started.store(false);
+        std::cerr << "TcpConnection::start could not create receiver thread: "
+                  << error.what() << '\n';
+        m_connected.store(false);
+        closeSocket();
+    }
 }
 
 void TcpConnection::close() {
-    if (!m_connected.exchange(false)) return;
+    m_closing.store(true);
+    m_connected.store(false);
+    closeSocket();
 
-    if (m_sock != INVALID_SOCKET) {
-        closesocket(m_sock);
-        m_sock = INVALID_SOCKET;
+    {
+        std::lock_guard<std::mutex> lock(m_recvThreadMutex);
+        if (m_recvThread.joinable()) {
+            if (std::this_thread::get_id() == m_recvThread.get_id()) {
+                m_recvThread.detach();
+            } else {
+                m_recvThread.join();
+            }
+        }
     }
 
-    if (m_recvThread.joinable() && std::this_thread::get_id() != m_recvThread.get_id()) {
-        m_recvThread.join();
+    {
+        std::lock_guard<std::mutex> lock(m_fileThreadMutex);
+        if (m_fileThread.joinable()) {
+            if (std::this_thread::get_id() == m_fileThread.get_id()) {
+                m_fileThread.detach();
+            } else {
+                m_fileThread.join();
+            }
+        }
     }
 }
 
 bool TcpConnection::sendAuth(const std::string& myName, int myTcpPort) {
-    // TODO: Do Duy Truong se hien thuc gui goi tin bat tay tai day
-    return true;
+    if (myName.empty() || myName.find('|') != std::string::npos ||
+        myTcpPort < 1 || myTcpPort > 65535) {
+        std::cerr << "TcpConnection::sendAuth received invalid peer identity\n";
+        return false;
+    }
+    return sendBytes(Protocol::buildTcpAuth(myName, myTcpPort));
 }
 
 bool TcpConnection::sendMsg(const std::string& text) {
-    // TODO: Do Duy Truong se hien thuc gui tin nhan theo framing MSG|<len>|<text> tai day
+    if (text.size() > kMaxMessageSize) {
+        std::cerr << "TcpConnection::sendMsg rejected a message larger than 16 MiB\n";
+        return false;
+    }
+    if (!m_connected.load() || m_closing.load()) {
+        return false;
+    }
+
+    const std::string frame = Protocol::buildTcpMsg(text);
+
+    std::unique_lock<std::mutex> sendLock(m_sendMutex, std::try_to_lock);
+    if (!sendLock.owns_lock()) {
+        {
+            std::lock_guard<std::mutex> qLock(m_queueMutex);
+            if (m_fileSending) {
+                if (!m_connected.load() || m_closing.load()) {
+                    return false;
+                }
+                m_pendingMsgs.push_back(frame);
+                return true;
+            }
+        }
+        sendLock.lock();
+    }
+
+    const SOCKET sock = m_sock.load();
+    if (!m_connected.load() || m_closing.load() || sock == INVALID_SOCKET) {
+        return false;
+    }
+    if (!sendAll(sock, frame)) {
+        std::cerr << "TcpConnection::sendMsg failed: " << WSAGetLastError() << '\n';
+        m_connected.store(false);
+        sendLock.unlock();
+        closeSocket();
+        return false;
+    }
     return true;
 }
 
+bool TcpConnection::sendBye() {
+    if (!m_connected.load() || m_closing.load()) {
+        return false;
+    }
+    std::unique_lock<std::mutex> sendLock(m_sendMutex, std::try_to_lock);
+    if (!sendLock.owns_lock()) {
+        return false;
+    }
+    const SOCKET sock = m_sock.load();
+    if (!m_connected.load() || sock == INVALID_SOCKET) {
+        return false;
+    }
+    return sendAll(sock, Protocol::buildTcpBye());
+}
+
+void TcpConnection::setPeerInfo(const std::string& name, int port) {
+    std::lock_guard<std::mutex> lock(m_peerMutex);
+    if (!name.empty()) {
+        m_peerName = name;
+    }
+    if (port > 0 && port <= 65535) {
+        m_peerPort = port;
+    }
+}
+
+void TcpConnection::setDownloadDir(const std::string& dir) {
+    std::lock_guard<std::mutex> lock(m_peerMutex);
+    if (!dir.empty()) {
+        m_downloadDir = dir;
+    }
+}
+
+int TcpConnection::getPeerPort() const {
+    std::lock_guard<std::mutex> lock(m_peerMutex);
+    return m_peerPort;
+}
+
+std::string TcpConnection::getPeerName() const {
+    std::lock_guard<std::mutex> lock(m_peerMutex);
+    return m_peerName;
+}
+
+std::string TcpConnection::getPeerKey() const {
+    std::lock_guard<std::mutex> lock(m_peerMutex);
+    return m_peerIp + ":" + std::to_string(m_peerPort);
+}
+
+bool TcpConnection::sendBytes(const std::string& bytes) {
+    bool success = false;
+    {
+        std::lock_guard<std::mutex> lock(m_sendMutex);
+        const SOCKET sock = m_sock.load();
+        if (m_connected.load() && !m_closing.load() && sock != INVALID_SOCKET) {
+            success = sendAll(sock, bytes);
+            if (!success) {
+                std::cerr << "TcpConnection send failed: " << WSAGetLastError() << '\n';
+            }
+        } else {
+            std::cerr << "TcpConnection cannot send because the connection is closed\n";
+        }
+    }
+    if (!success) {
+        m_connected.store(false);
+        closeSocket();
+    }
+    return success;
+}
+
+void TcpConnection::drainPendingMessagesLocked(SOCKET sock) {
+    while (true) {
+        std::vector<std::string> pending;
+        {
+            std::lock_guard<std::mutex> qLock(m_queueMutex);
+            if (m_pendingMsgs.empty()) {
+                m_fileSending = false;
+                break;
+            }
+            pending.swap(m_pendingMsgs);
+        }
+        for (const auto& frame : pending) {
+            if (!m_connected.load() || m_closing.load() || sock == INVALID_SOCKET ||
+                !sendAll(sock, frame)) {
+                std::lock_guard<std::mutex> qLock(m_queueMutex);
+                m_pendingMsgs.clear();
+                m_fileSending = false;
+                return;
+            }
+        }
+    }
+}
+
+void TcpConnection::closeSocket() {
+    std::lock_guard<std::mutex> closeLock(m_closeMutex);
+    const SOCKET sock = m_sock.exchange(INVALID_SOCKET);
+    if (sock == INVALID_SOCKET) {
+        return;
+    }
+    shutdown(sock, SD_BOTH);
+    closesocket(sock);
+}
+
 void TcpConnection::sendFileAsync(const std::string& filePath,
-                                 std::function<void(int percent)> onProgress,
-                                 std::function<void(bool success, const std::string& err)> onFinished) {
-    // TODO: Mai Huu Tri se khoi chay luong sendFileWorker tai day
-    std::thread sender(&TcpConnection::sendFileWorker, this, filePath, onProgress, onFinished);
-    sender.detach();
+                                  std::function<void(int percent)> onProgress,
+                                  std::function<void(bool success, const std::string& err)> onFinished) {
+    if (!m_connected.load() || m_closing.load()) {
+        if (onFinished) {
+            onFinished(false, "Ket noi TCP da dong");
+        }
+        return;
+    }
+
+    std::lock_guard<std::mutex> threadLock(m_fileThreadMutex);
+    {
+        std::lock_guard<std::mutex> qLock(m_queueMutex);
+        if (m_fileSending) {
+            if (onFinished) {
+                onFinished(false, "Dang gui mot tap tin khac tren ket noi nay");
+            }
+            return;
+        }
+        m_fileSending = true;
+    }
+
+    if (m_fileThread.joinable()) {
+        if (std::this_thread::get_id() == m_fileThread.get_id()) {
+            m_fileThread.detach();
+        } else {
+            m_fileThread.join();
+        }
+    }
+
+    try {
+        m_fileThread = std::thread(&TcpConnection::sendFileWorker, this, filePath, onProgress, onFinished);
+    } catch (const std::system_error& error) {
+        {
+            std::lock_guard<std::mutex> qLock(m_queueMutex);
+            m_fileSending = false;
+        }
+        if (onFinished) {
+            onFinished(false, std::string("Khong the tao luong gui file: ") + error.what());
+        }
+    }
 }
 
 void TcpConnection::sendFileWorker(std::string filePath,
-                                  std::function<void(int percent)> onProgress,
-                                  std::function<void(bool success, const std::string& err)> onFinished) {
-    // TODO: Mai Huu Tri se hien thuc doc file theo chunk 64KB va gui qua socket tai day
+                                   std::function<void(int percent)> onProgress,
+                                   std::function<void(bool success, const std::string& err)> onFinished) {
+    auto finishWithError = [&](const std::string& err) {
+        {
+            std::lock_guard<std::mutex> qLock(m_queueMutex);
+            m_fileSending = false;
+            m_pendingMsgs.clear();
+        }
+        if (onFinished) {
+            onFinished(false, err);
+        }
+    };
+
+    const std::filesystem::path srcPath = utf8ToPath(filePath);
+    std::error_code ec;
+    if (!std::filesystem::exists(srcPath, ec) || !std::filesystem::is_regular_file(srcPath, ec)) {
+        std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        drainPendingMessagesLocked(m_sock.load());
+        if (onFinished) {
+            onFinished(false, "Khong tim thay tep tin hop le");
+        }
+        return;
+    }
+
+    const std::uint64_t fileSize = static_cast<std::uint64_t>(std::filesystem::file_size(srcPath, ec));
+    if (ec) {
+        std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        drainPendingMessagesLocked(m_sock.load());
+        if (onFinished) {
+            onFinished(false, "Khong doc duoc kich thuoc tep tin");
+        }
+        return;
+    }
+
+    std::ifstream inFile(srcPath, std::ios::binary);
+    if (!inFile.is_open()) {
+        std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        drainPendingMessagesLocked(m_sock.load());
+        if (onFinished) {
+            onFinished(false, "Khong mo duoc tep tin de doc");
+        }
+        return;
+    }
+
+    const std::string safeFileName = sanitizeFileName(pathToUtf8(srcPath.filename()));
+    const std::string header = Protocol::buildTcpFileHeader(safeFileName, fileSize);
+
+    bool transferOk = false;
+    std::string errorDetail;
+
+    {
+        std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        const SOCKET sock = m_sock.load();
+        if (!m_connected.load() || m_closing.load() || sock == INVALID_SOCKET) {
+            errorDetail = "Ket noi da bi ngat truoc khi gui file";
+        } else if (!sendAll(sock, header)) {
+            errorDetail = "Loi gui header tap tin qua socket";
+            m_connected.store(false);
+        } else {
+            if (onProgress) {
+                onProgress(0);
+            }
+
+            if (fileSize == 0) {
+                transferOk = true;
+                if (onProgress) {
+                    onProgress(100);
+                }
+            } else {
+                std::vector<char> buffer(kFileChunkSize);
+                std::uint64_t sentBytes = 0;
+                int lastPercent = 0;
+                transferOk = true;
+
+                while (sentBytes < fileSize) {
+                    if (!m_connected.load() || m_closing.load()) {
+                        transferOk = false;
+                        errorDetail = "Ket noi bi ngat trong qua trinh gui file";
+                        break;
+                    }
+
+                    const std::size_t toRead = static_cast<std::size_t>(
+                        std::min<std::uint64_t>(kFileChunkSize, fileSize - sentBytes));
+                    inFile.read(buffer.data(), static_cast<std::streamsize>(toRead));
+                    const std::streamsize bytesRead = inFile.gcount();
+                    if (bytesRead <= 0) {
+                        transferOk = false;
+                        errorDetail = "Loi doc du lieu tu o dia";
+                        break;
+                    }
+
+                    if (!sendAllRaw(sock, buffer.data(), static_cast<std::size_t>(bytesRead))) {
+                        transferOk = false;
+                        errorDetail = "Loi gui du lieu file qua socket";
+                        m_connected.store(false);
+                        break;
+                    }
+
+                    sentBytes += static_cast<std::uint64_t>(bytesRead);
+                    const int percent = static_cast<int>((sentBytes * 100ULL) / fileSize);
+                    if (percent != lastPercent) {
+                        lastPercent = percent;
+                        if (onProgress) {
+                            onProgress(percent);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (transferOk) {
+            drainPendingMessagesLocked(sock);
+        }
+    }
+
+    if (!transferOk) {
+        closeSocket();
+        finishWithError(errorDetail);
+        return;
+    }
+
+    if (onFinished) {
+        onFinished(true, "");
+    }
 }
 
 void TcpConnection::receiverLoop() {
-    // TODO: Do Duy Truong & Mai Huu Tri se hien thuc luong nhan MSG va FILE tai day
-}
+    std::string errorMessage;
 
+    while (m_connected.load() && !m_closing.load()) {
+        const SOCKET sock = m_sock.load();
+        if (sock == INVALID_SOCKET) {
+            break;
+        }
+
+        std::string command;
+        if (!receiveField(sock, command, 16)) {
+            break;
+        }
+
+        if (command == "AUTH") {
+            std::string peerName;
+            std::string portText;
+            std::uint64_t peerPort = 0;
+            if (!receiveField(sock, peerName, kMaxHeaderFieldSize) ||
+                !receiveField(sock, portText, 5) ||
+                peerName.empty() || !parseUnsigned(portText, peerPort) ||
+                peerPort == 0 || peerPort > 65535) {
+                errorMessage = "TcpConnection received an invalid AUTH frame";
+                break;
+            }
+
+            std::function<void(const std::string&, int)> callback;
+            {
+                std::lock_guard<std::mutex> lock(m_peerMutex);
+                if (m_authenticated) {
+                    errorMessage = "TcpConnection received duplicate AUTH";
+                    break;
+                }
+                m_authenticated = true;
+                m_peerName = peerName;
+                m_peerPort = static_cast<int>(peerPort);
+                callback = onAuthenticated;
+            }
+            if (callback) {
+                callback(peerName, static_cast<int>(peerPort));
+            }
+            continue;
+        }
+
+        if (command == "MSG") {
+            std::string lengthText;
+            std::uint64_t messageSize = 0;
+            if (!receiveField(sock, lengthText, 20) ||
+                !parseUnsigned(lengthText, messageSize) ||
+                messageSize > kMaxMessageSize) {
+                errorMessage = "TcpConnection received an invalid MSG length";
+                break;
+            }
+
+            std::string message(static_cast<std::size_t>(messageSize), '\0');
+            if (messageSize > 0 &&
+                !receiveExact(sock, message.data(), static_cast<std::size_t>(messageSize))) {
+                break;
+            }
+
+            const auto callback = onMessageReceived;
+            if (callback) {
+                callback(message);
+            }
+            continue;
+        }
+
+        if (command == "FILE") {
+            std::string rawFileName;
+            std::string sizeText;
+            std::uint64_t fileSize = 0;
+            if (!receiveField(sock, rawFileName, kMaxHeaderFieldSize) ||
+                !receiveField(sock, sizeText, 32) ||
+                rawFileName.empty() || !parseUnsigned(sizeText, fileSize)) {
+                errorMessage = "TcpConnection received an invalid FILE header";
+                break;
+            }
+
+            const std::string safeFileName = sanitizeFileName(rawFileName);
+            std::string downloadDirStr;
+            {
+                std::lock_guard<std::mutex> lock(m_peerMutex);
+                downloadDirStr = m_downloadDir;
+            }
+
+            const std::filesystem::path downloadDir = utf8ToPath(downloadDirStr);
+            std::error_code ec;
+            std::filesystem::create_directories(downloadDir, ec);
+            if (ec) {
+                errorMessage = "TcpConnection could not create downloads directory";
+                const auto failCb = onFileRecvFailed;
+                if (failCb) {
+                    failCb(safeFileName, errorMessage);
+                }
+                break;
+            }
+
+            const std::filesystem::path partPath = buildUniqueTargetPath(downloadDir, safeFileName, ".part");
+            std::ofstream outFile(partPath, std::ios::binary | std::ios::trunc);
+            if (!outFile.is_open()) {
+                errorMessage = "TcpConnection could not open temporary file for writing";
+                const auto failCb = onFileRecvFailed;
+                if (failCb) {
+                    failCb(safeFileName, errorMessage);
+                }
+                break;
+            }
+
+            const auto progressCb = onFileRecvProgress;
+            if (progressCb) {
+                progressCb(safeFileName, 0);
+            }
+
+            bool recvOk = true;
+            std::uint64_t receivedBytes = 0;
+            int lastPercent = 0;
+            if (fileSize > 0) {
+                std::vector<char> buffer(kFileChunkSize);
+                while (receivedBytes < fileSize) {
+                    if (!m_connected.load() || m_closing.load()) {
+                        recvOk = false;
+                        break;
+                    }
+                    const int toRead = static_cast<int>(
+                        std::min<std::uint64_t>(kFileChunkSize, fileSize - receivedBytes));
+                    const int bytesRead = recv(sock, buffer.data(), toRead, 0);
+                    if (bytesRead <= 0) {
+                        recvOk = false;
+                        break;
+                    }
+                    outFile.write(buffer.data(), bytesRead);
+                    if (!outFile.good()) {
+                        recvOk = false;
+                        errorMessage = "TcpConnection failed writing received file to disk";
+                        break;
+                    }
+                    receivedBytes += static_cast<std::uint64_t>(bytesRead);
+                    const int percent = static_cast<int>((receivedBytes * 100ULL) / fileSize);
+                    if (percent != lastPercent) {
+                        lastPercent = percent;
+                        if (progressCb) {
+                            progressCb(safeFileName, percent);
+                        }
+                    }
+                }
+            } else {
+                if (progressCb) {
+                    progressCb(safeFileName, 100);
+                }
+            }
+
+            outFile.flush();
+            outFile.close();
+
+            if (!recvOk || receivedBytes != fileSize) {
+                std::filesystem::remove(partPath, ec);
+                const auto failCb = onFileRecvFailed;
+                if (failCb) {
+                    failCb(safeFileName, errorMessage.empty() ? "Qua trinh nhan file bi gian doan" : errorMessage);
+                }
+                break;
+            }
+
+            const std::filesystem::path finalPath = buildUniqueTargetPath(downloadDir, safeFileName);
+            std::filesystem::rename(partPath, finalPath, ec);
+            if (ec) {
+                std::filesystem::remove(partPath, ec);
+                errorMessage = "TcpConnection could not finalize downloaded file";
+                const auto failCb = onFileRecvFailed;
+                if (failCb) {
+                    failCb(safeFileName, errorMessage);
+                }
+                break;
+            }
+
+            const auto finishedCb = onFileRecvFinished;
+            if (finishedCb) {
+                finishedCb(safeFileName, pathToUtf8(finalPath));
+            }
+            continue;
+        }
+
+        if (command == "BYE") {
+            break;
+        }
+
+        errorMessage = "TcpConnection received an unknown frame type: " + command;
+        break;
+    }
+
+    if (!errorMessage.empty()) {
+        std::cerr << errorMessage << '\n';
+    }
+
+    const bool wasClosing = m_closing.load();
+    const bool shouldNotify = m_connected.exchange(false) && !wasClosing;
+    closeSocket();
+    if (shouldNotify) {
+        const auto callback = onDisconnected;
+        if (callback) {
+            callback();
+        }
+    }
+}

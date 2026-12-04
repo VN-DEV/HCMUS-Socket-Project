@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <string>
+#include <vector>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -10,73 +11,91 @@
 
 /*
  * ============================================================================
- * TẬP TIN: src/network/TcpConnection.h
- * NGƯỜI PHỤ TRÁCH: Đỗ Duy Trường (Chat 1-1) & Mai Hữu Trí (Truyền File)
- * 
- * MÔ TẢ:
- * Class quản lý một kết nối TCP trực tiếp 1-1 với một bạn chat:
- * - Gửi/nhận tin nhắn chat thời gian thực.
- * - Gửi/nhận file nhị phân trên luồng riêng (không nghẽn chat).
- * - Bóc tách gói tin theo đúng chuẩn framing (AUTH, MSG, FILE, BYE).
- * 
- * CƠ CHẾ HOẠT ĐỘNG (MỤC 3.3, 3.4 & 5.2 TRONG ĐỀ BÀI):
- * 1. receiverLoop (Luồng nhận): Chạy ngầm liên tục đọc byte stream từ socket.
- * 2. sendFileWorker (Luồng gửi file): Chạy trên luồng riêng, chia nhỏ file thành
- *    các khối chunk 64KB để truyền và phát tín hiệu tiến trình %.
- * 3. sendMutex: Khóa chống gửi chồng chéo dữ liệu giữa luồng chat và luồng file.
+ * TAP TIN: src/network/TcpConnection.h
+ * NGUOI PHU TRACH: Do Duy Truong (Chat 1-1 & Dong bo) & Mai Huu Tri (Truyen File)
+ *
+ * MO TA:
+ * Class quan ly mot ket noi TCP truc tiep 1-1 voi mot ban chat:
+ * - Gui/nhan tin nhan chat thoi gian thuc.
+ * - Gui/nhan file nhi phan theo khoi 64KB tren luong rieng (khong nghen chat).
+ * - Boc tach goi tin theo dung chuan framing (AUTH, MSG, FILE, BYE).
  * ============================================================================
  */
 
 class TcpConnection {
 public:
-    TcpConnection(SOCKET sock, const std::string& peerIp);
+    TcpConnection(SOCKET sock, const std::string& peerIp, int peerPort = 0);
     ~TcpConnection();
 
-    // Khởi động luồng nhận dữ liệu (receiverLoop)
+    TcpConnection(const TcpConnection&) = delete;
+    TcpConnection& operator=(const TcpConnection&) = delete;
+
+    // Khoi dong luong nhan du lieu (receiverLoop)
     void start();
 
-    // Đóng kết nối an toàn
+    // Dong ket noi an toan va cho cac luong worker ket thuc
     void close();
 
-    // Gửi gói tin bắt tay định danh AUTH|<myName>|<myTcpPort>|
+    // Gui goi tin bat tay dinh danh AUTH|<myName>|<myTcpPort>|
     bool sendAuth(const std::string& myName, int myTcpPort);
 
-    // Gửi tin nhắn chat MSG|<length>|<text>
+    // Gui tin nhan chat MSG|<length>|<text>
     bool sendMsg(const std::string& text);
 
-    // Gửi file không làm nghẽn chat (chạy trên luồng riêng)
+    // Gui goi bao ngat ket noi chu dong BYE|
+    bool sendBye();
+
+    // Gui file khong lam nghen giao dien (chay tren luong rieng, chunk 64KB)
     void sendFileAsync(const std::string& filePath,
                        std::function<void(int percent)> onProgress,
                        std::function<void(bool success, const std::string& err)> onFinished);
 
-    bool isConnected() const { return m_connected; }
-    std::string getPeerIp() const { return m_peerIp; }
-    int getPeerPort() const { return m_peerPort; }
-    std::string getPeerName() const { return m_peerName; }
-    std::string getPeerKey() const { return m_peerIp + ":" + std::to_string(m_peerPort); }
+    void setPeerInfo(const std::string& name, int port);
+    void setDownloadDir(const std::string& dir);
 
-    // Callbacks thông báo sự kiện lên ChatManager / UI
+    bool isConnected() const { return m_connected.load(); }
+    std::string getPeerIp() const { return m_peerIp; }
+    int getPeerPort() const;
+    std::string getPeerName() const;
+    std::string getPeerKey() const;
+
+    // Callbacks thong bao su kien len ChatManager / UI
     std::function<void(const std::string& name, int port)> onAuthenticated;
     std::function<void(const std::string& text)> onMessageReceived;
     std::function<void(const std::string& fileName, int percent)> onFileRecvProgress;
     std::function<void(const std::string& fileName, const std::string& savePath)> onFileRecvFinished;
+    std::function<void(const std::string& fileName, const std::string& err)> onFileRecvFailed;
     std::function<void()> onDisconnected;
 
 private:
-    // Luồng nhận dữ liệu (TCP Receiver Thread)
     void receiverLoop();
-
-    // Luồng worker truyền file
     void sendFileWorker(std::string filePath,
                         std::function<void(int percent)> onProgress,
                         std::function<void(bool success, const std::string& err)> onFinished);
+    bool sendBytes(const std::string& bytes);
+    void drainPendingMessagesLocked(SOCKET sock);
+    void closeSocket();
 
-    SOCKET m_sock = INVALID_SOCKET;
+    std::atomic<SOCKET> m_sock{INVALID_SOCKET};
     std::string m_peerIp;
     int m_peerPort = 0;
     std::string m_peerName = "Unknown";
+    bool m_authenticated = false;
+    std::string m_downloadDir = "downloads";
+
     std::atomic<bool> m_connected{false};
+    std::atomic<bool> m_started{false};
+    std::atomic<bool> m_closing{false};
+
+    bool m_fileSending = false;
+    std::vector<std::string> m_pendingMsgs;
 
     std::thread m_recvThread;
-    std::mutex m_sendMutex; // Khóa bảo vệ hàm send() tránh xung đột dữ liệu
+    std::thread m_fileThread;
+    std::mutex m_sendMutex;
+    std::mutex m_queueMutex;
+    mutable std::mutex m_peerMutex;
+    std::mutex m_closeMutex;
+    std::mutex m_recvThreadMutex;
+    std::mutex m_fileThreadMutex;
 };
