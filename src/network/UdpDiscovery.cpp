@@ -91,6 +91,30 @@ std::vector<UdpDiscovery::InterfaceEndpoint> UdpDiscovery::getActiveInterfaces()
 }
 
 std::string UdpDiscovery::getLocalLanIp() {
+    // Do tim card mang chinh (Wi-Fi/Ethernet) qua bang dinh tuyen Windows (khong gui goi ra ngoai)
+    SOCKET probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (probe != INVALID_SOCKET) {
+        sockaddr_in remote{};
+        remote.sin_family = AF_INET;
+        remote.sin_port = htons(53);
+        inet_pton(AF_INET, "8.8.8.8", &remote.sin_addr);
+        if (connect(probe, reinterpret_cast<sockaddr*>(&remote), sizeof(remote)) == 0) {
+            sockaddr_in local{};
+            int localLen = sizeof(local);
+            if (getsockname(probe, reinterpret_cast<sockaddr*>(&local), &localLen) == 0) {
+                char ipStr[INET_ADDRSTRLEN]{};
+                if (inet_ntop(AF_INET, &local.sin_addr, ipStr, sizeof(ipStr))) {
+                    const std::string resolved(ipStr);
+                    if (!resolved.empty() && resolved != "0.0.0.0" && resolved != "127.0.0.1") {
+                        closesocket(probe);
+                        return resolved;
+                    }
+                }
+            }
+        }
+        closesocket(probe);
+    }
+
     auto ifs = getActiveInterfaces();
     if (!ifs.empty()) {
         return ifs.front().localIp;
@@ -318,10 +342,10 @@ void UdpDiscovery::sendPresencePacket() {
                 in_addr mcastIf = bindAddr.sin_addr;
                 setsockopt(ifSock, IPPROTO_IP, IP_MULTICAST_IF,
                            reinterpret_cast<const char*>(&mcastIf), sizeof(mcastIf));
-                unsigned char ttl = 1;
+                DWORD ttl = 1;
                 setsockopt(ifSock, IPPROTO_IP, IP_MULTICAST_TTL,
                            reinterpret_cast<const char*>(&ttl), sizeof(ttl));
-                unsigned char loop = 1;
+                DWORD loop = 1;
                 setsockopt(ifSock, IPPROTO_IP, IP_MULTICAST_LOOP,
                            reinterpret_cast<const char*>(&loop), sizeof(loop));
 

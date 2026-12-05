@@ -61,6 +61,7 @@ private slots:
     void onRefreshPeerList();
     void onStatusChanged(int index);
     void onConnectIpClicked();
+    void onLeaveChatClicked();
     void onToggleTheme();
     void onDisconnectClicked();
 
@@ -70,6 +71,7 @@ private:
     void applyStyleSheet();
     void renderMessageBubble(const QString& sender, const QString& text, const QString& timeStr, bool isMine);
     void appendSystemNotice(const QString& text, bool isError = false);
+    void showNotification(const QString& text, bool isAlert = false);
     void updatePeerUnreadBadge(const QString& peerKey, int unreadCount);
     void scrollToBottom();
 
@@ -85,8 +87,11 @@ private:
     QLabel* m_partnerHeaderLabel = nullptr;
     QLabel* m_partnerStatusLabel = nullptr;
     QLabel* m_connectedBadge = nullptr;
+    QPushButton* m_leaveChatBtn = nullptr;
     QPushButton* m_disconnectBtn = nullptr;
     QPushButton* m_themeBtn = nullptr;
+    QLabel* m_notifyBanner = nullptr;
+    QTimer* m_notifyTimer = nullptr;
 
     QScrollArea* m_chatScrollArea = nullptr;
     QWidget* m_scrollContent = nullptr;
@@ -110,4 +115,5 @@ private:
     TcpServer m_tcpServer;
     ChatManager m_chatManager;
     QTimer* m_refreshTimer = nullptr;
+    std::vector<std::thread> m_connectThreads;
 };

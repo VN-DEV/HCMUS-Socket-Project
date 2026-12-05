@@ -64,9 +64,18 @@ MainWindow::~MainWindow() {
     if (m_refreshTimer) {
         m_refreshTimer->stop();
     }
+    if (m_notifyTimer) {
+        m_notifyTimer->stop();
+    }
     m_UdpDiscovery.stop();
     m_tcpServer.stop();
     m_chatManager.closeAllConnections();
+    for (auto& t : m_connectThreads) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+    m_connectThreads.clear();
 }
 
 void MainWindow::setupBackendCallbacks() {
@@ -112,6 +121,13 @@ void MainWindow::setupBackendCallbacks() {
         }, Qt::QueuedConnection);
     };
 
+    m_chatManager.onNotification = [self](const std::string& notice) {
+        QMetaObject::invokeMethod(self, [self, notice]() {
+            if (!self) return;
+            self->showNotification(QString::fromUtf8(notice.c_str()), false);
+        }, Qt::QueuedConnection);
+    };
+
     m_chatManager.onFileReceiveProgress = [self](const std::string& peerKey, const std::string& fileName, int percent) {
         QMetaObject::invokeMethod(self, [self, peerKey, fileName, percent]() {
             if (!self) return;
@@ -151,6 +167,9 @@ void MainWindow::setupBackendCallbacks() {
         QMetaObject::invokeMethod(self, [self, peerKey]() {
             if (!self) return;
             if (QString::fromStdString(peerKey) == self->m_currentPeerKey) {
+                if (self->m_connectedBadge) {
+                    self->m_connectedBadge->setText("Đã ngắt TCP");
+                }
                 self->appendSystemNotice("Kết nối TCP đã đóng (sẽ tự kết nối lại khi gửi tin mới).", false);
             }
         }, Qt::QueuedConnection);
@@ -297,6 +316,14 @@ void MainWindow::setupUi() {
     headerLayout->addWidget(m_connectedBadge);
     headerLayout->addSpacing(8);
 
+    m_leaveChatBtn = new QPushButton("Rời chat", chatHeader);
+    m_leaveChatBtn->setObjectName("leaveChatBtn");
+    m_leaveChatBtn->setCursor(Qt::PointingHandCursor);
+    m_leaveChatBtn->setFixedHeight(34);
+    m_leaveChatBtn->setVisible(false);
+    headerLayout->addWidget(m_leaveChatBtn);
+    headerLayout->addSpacing(8);
+
     m_disconnectBtn = new QPushButton("Ngắt kết nối", chatHeader);
     m_disconnectBtn->setObjectName("disconnectBtn");
     m_disconnectBtn->setCursor(Qt::PointingHandCursor);
@@ -311,6 +338,19 @@ void MainWindow::setupUi() {
     headerLayout->addWidget(m_themeBtn);
 
     rightLayout->addWidget(chatHeader);
+
+    m_notifyBanner = new QLabel("", rightPanel);
+    m_notifyBanner->setObjectName("notifyBanner");
+    m_notifyBanner->setAlignment(Qt::AlignCenter);
+    m_notifyBanner->setFixedHeight(30);
+    m_notifyBanner->setVisible(false);
+    rightLayout->addWidget(m_notifyBanner);
+
+    m_notifyTimer = new QTimer(this);
+    m_notifyTimer->setSingleShot(true);
+    connect(m_notifyTimer, &QTimer::timeout, this, [this]() {
+        if (m_notifyBanner) m_notifyBanner->setVisible(false);
+    });
 
     m_chatScrollArea = new QScrollArea(rightPanel);
     m_chatScrollArea->setObjectName("chatScrollArea");
@@ -374,6 +414,7 @@ void MainWindow::setupUi() {
     connect(m_messageInput, &QLineEdit::returnPressed, this, &MainWindow::onSendMessageClicked);
     connect(m_sendFileBtn, &QPushButton::clicked, this, &MainWindow::onSendFileClicked);
     connect(m_peerListWidget, &QListWidget::itemClicked, this, &MainWindow::onPeerSelected);
+    connect(m_leaveChatBtn, &QPushButton::clicked, this, &MainWindow::onLeaveChatClicked);
     connect(m_disconnectBtn, &QPushButton::clicked, this, &MainWindow::onDisconnectClicked);
     connect(m_connectIpBtn, &QPushButton::clicked, this, &MainWindow::onConnectIpClicked);
     connect(m_statusCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onStatusChanged);
@@ -514,6 +555,30 @@ void MainWindow::applyStyleSheet() {
             padding: 4px 12px;
             font-size: 12px;
             font-weight: 700;
+        }
+
+        #leaveChatBtn {
+            background-color: #F0F2F5;
+            color: #050505;
+            border: 1px solid #CCD0D5;
+            border-radius: 14px;
+            padding: 6px 12px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        #leaveChatBtn:hover {
+            background-color: #E4E6EB;
+        }
+
+        #notifyBanner {
+            background-color: #EBF5FF;
+            color: #0066CC;
+            border: 1px solid #BEE3F8;
+            border-radius: 10px;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 0 12px;
         }
 
         #disconnectBtn {
@@ -663,6 +728,26 @@ void MainWindow::appendSystemNotice(const QString& text, bool isError) {
     scrollToBottom();
 }
 
+void MainWindow::showNotification(const QString& text, bool isAlert) {
+    if (!m_notifyBanner) return;
+    m_notifyBanner->setText(text);
+    if (isAlert) {
+        m_notifyBanner->setStyleSheet(
+            "background-color: #FDE8E8; color: #C81E1E; border: 1px solid #F8B4B4;"
+            "border-radius: 10px; font-size: 12px; font-weight: 600; padding: 0 12px;");
+    } else if (m_isDarkMode) {
+        m_notifyBanner->setStyleSheet(
+            "background-color: #233644; color: #63B3ED; border: 1px solid #2B6CB0;"
+            "border-radius: 10px; font-size: 12px; font-weight: 600; padding: 0 12px;");
+    } else {
+        m_notifyBanner->setStyleSheet("");
+    }
+    m_notifyBanner->setVisible(true);
+    if (m_notifyTimer) {
+        m_notifyTimer->start(4500);
+    }
+}
+
 void MainWindow::scrollToBottom() {
     QTimer::singleShot(40, this, [this]() {
         if (m_chatScrollArea && m_chatScrollArea->verticalScrollBar()) {
@@ -756,6 +841,8 @@ void MainWindow::onConnectIpClicked() {
 void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int port, const QString& status, int unreadCount) {
     const QString key = ip + ":" + QString::number(port);
     const QString dotColor = (status == "away") ? "#F0B232" : "#23A55A";
+    const QString statusText = (status == "away") ? "Bận" : "Trực tuyến";
+    const QString endpointWithStatus = key + " • " + statusText;
 
     for (int i = 0; i < m_peerListWidget->count(); ++i) {
         QListWidgetItem* item = m_peerListWidget->item(i);
@@ -769,6 +856,9 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
                 if (auto* nameLbl = w->findChild<QLabel*>("peerNameLabel")) {
                     nameLbl->setText(name);
                 }
+                if (auto* epLbl = w->findChild<QLabel*>("peerEndpointLabel")) {
+                    epLbl->setText(endpointWithStatus);
+                }
                 if (auto* badge = w->findChild<QLabel*>("unreadBadge")) {
                     badge->setText(QString::number(unreadCount));
                     badge->setVisible(unreadCount > 0);
@@ -777,7 +867,6 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
             if (key == m_currentPeerKey) {
                 m_currentPeerName = name;
                 m_partnerHeaderLabel->setText("Trò chuyện cùng " + m_currentPeerName);
-                const QString statusText = (status == "away") ? "Bận" : "Trực tuyến";
                 m_partnerStatusLabel->setText(m_currentPeerKey + " • " + statusText);
             }
             return;
@@ -809,7 +898,7 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
     nameLabel->setObjectName("peerNameLabel");
     nameLabel->setFixedHeight(18);
 
-    QLabel* endpointLabel = new QLabel(key, itemWidget);
+    QLabel* endpointLabel = new QLabel(endpointWithStatus, itemWidget);
     endpointLabel->setObjectName("peerEndpointLabel");
     endpointLabel->setFixedHeight(16);
 
@@ -828,6 +917,8 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
     if (m_peerCountLabel) {
         m_peerCountLabel->setText(QString("Bạn bè trong mạng LAN  <font color='#0084FF'><b>(%1)</b></font>").arg(m_peerListWidget->count()));
     }
+
+    showNotification(QString("%1 (%2) vừa trực tuyến.").arg(name, key), false);
 }
 
 void MainWindow::updatePeerUnreadBadge(const QString& peerKey, int unreadCount) {
@@ -846,10 +937,14 @@ void MainWindow::updatePeerUnreadBadge(const QString& peerKey, int unreadCount) 
 }
 
 void MainWindow::removePeer(const QString& peerKey) {
+    QString removedName = peerKey;
+    bool found = false;
     for (int i = 0; i < m_peerListWidget->count(); ++i) {
         QListWidgetItem* item = m_peerListWidget->item(i);
         if (item->data(Qt::UserRole).toString() == peerKey) {
+            removedName = item->data(Qt::UserRole + 1).toString();
             delete m_peerListWidget->takeItem(i);
+            found = true;
             break;
         }
     }
@@ -858,6 +953,10 @@ void MainWindow::removePeer(const QString& peerKey) {
     }
 
     m_chatManager.disconnectPeer(peerKey.toUtf8().toStdString());
+
+    if (found) {
+        showNotification(QString("%1 (%2) đã ngoại tuyến.").arg(removedName, peerKey), true);
+    }
 
     if (peerKey == m_currentPeerKey) {
         m_currentPeerKey.clear();
@@ -868,6 +967,9 @@ void MainWindow::removePeer(const QString& peerKey) {
         m_partnerStatusLabel->setText("Người bạn này đã ngắt kết nối");
         if (m_connectedBadge) {
             m_connectedBadge->setVisible(false);
+        }
+        if (m_leaveChatBtn) {
+            m_leaveChatBtn->setVisible(false);
         }
 
         m_messageInput->setEnabled(false);
@@ -903,9 +1005,12 @@ void MainWindow::onSendMessageClicked() {
     if (text.isEmpty()) return;
 
     if (!m_chatManager.sendMessage(text.toUtf8().toStdString())) {
+        if (m_connectedBadge) m_connectedBadge->setText("Lỗi kết nối");
         appendSystemNotice("Không thể gửi tin nhắn tới " + m_currentPeerName + " (lỗi kết nối TCP).", true);
         return;
     }
+
+    if (m_connectedBadge) m_connectedBadge->setText("Đã kết nối");
 
     const QString now = QDateTime::currentDateTime().toString("hh:mm");
     appendChatMessage(m_myName, text, now, true);
@@ -982,6 +1087,10 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
     m_partnerStatusLabel->setText(m_currentPeerKey + " • " + statusText);
     if (m_connectedBadge) {
         m_connectedBadge->setVisible(true);
+        m_connectedBadge->setText(m_chatManager.isPeerConnected(peerKeyUtf8) ? "Đã kết nối" : "Đang kết nối...");
+    }
+    if (m_leaveChatBtn) {
+        m_leaveChatBtn->setVisible(true);
     }
 
     while (m_messagesLayout->count() > 1) {
@@ -1010,6 +1119,68 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
     m_messageInput->setFocus();
     m_sendBtn->setEnabled(true);
     m_sendFileBtn->setEnabled(true);
+
+    // Chu dong mo ket noi TCP ngay khi chon ban chat (chay luong nen de khong do UI)
+    if (!m_chatManager.isPeerConnected(peerKeyUtf8)) {
+        const int colonIdx = m_currentPeerKey.lastIndexOf(':');
+        if (colonIdx > 0 && colonIdx + 1 < m_currentPeerKey.size()) {
+            const std::string targetIp = m_currentPeerKey.left(colonIdx).toStdString();
+            const int targetPort = m_currentPeerKey.mid(colonIdx + 1).toInt();
+            const QString targetKey = m_currentPeerKey;
+            const QString targetName = m_currentPeerName;
+            QPointer<MainWindow> self(this);
+
+            m_connectThreads.emplace_back([this, self, targetIp, targetPort, targetKey, targetName]() {
+                const bool ok = (m_chatManager.getOrCreateConnection(targetIp, targetPort) != nullptr);
+                QMetaObject::invokeMethod(self, [self, targetKey, targetName, ok]() {
+                    if (!self || self->m_currentPeerKey != targetKey) return;
+                    if (ok) {
+                        if (self->m_connectedBadge) self->m_connectedBadge->setText("Đã kết nối");
+                    } else {
+                        if (self->m_connectedBadge) self->m_connectedBadge->setText("Lỗi kết nối");
+                        self->appendSystemNotice(
+                            QString("Không thể mở kết nối TCP tới %1 (%2). Người này có thể đã offline hoặc bị chặn Firewall.")
+                                .arg(targetName, targetKey),
+                            true
+                        );
+                    }
+                }, Qt::QueuedConnection);
+            });
+        }
+    }
+}
+
+void MainWindow::onLeaveChatClicked() {
+    if (m_currentPeerKey.isEmpty()) return;
+
+    const QString leftName = m_currentPeerName;
+    m_chatManager.disconnectPeer(m_currentPeerKey.toUtf8().toStdString());
+    m_chatManager.selectPartner("");
+
+    m_currentPeerKey.clear();
+    m_currentPeerName.clear();
+    m_peerListWidget->clearSelection();
+
+    m_partnerHeaderLabel->setText("Chưa chọn người nhận");
+    m_partnerStatusLabel->setText("Nhấp vào bạn bè bên trái để bắt đầu nhắn tin hoặc gửi file");
+    if (m_connectedBadge) m_connectedBadge->setVisible(false);
+    if (m_leaveChatBtn) m_leaveChatBtn->setVisible(false);
+
+    m_messageInput->clear();
+    m_messageInput->setEnabled(false);
+    m_messageInput->setPlaceholderText("Nhấp vào bạn bè bên trái để bắt đầu chat...");
+    m_sendBtn->setEnabled(false);
+    m_sendFileBtn->setEnabled(false);
+
+    while (m_messagesLayout->count() > 1) {
+        QLayoutItem* layoutItem = m_messagesLayout->takeAt(0);
+        if (layoutItem->widget()) {
+            delete layoutItem->widget();
+        }
+        delete layoutItem;
+    }
+
+    showNotification(QString("Đã đóng phiên trò chuyện với %1.").arg(leftName), false);
 }
 
 void MainWindow::onToggleTheme() {
@@ -1036,6 +1207,7 @@ void MainWindow::onToggleTheme() {
             #unreadBadge { background-color: #5865F2; color: #FFFFFF; border-radius: 10px; padding: 2px 7px; font-size: 11px; font-weight: 700; }
             #chatPartnerTitle { font-size: 16px; font-weight: 700; color: #FFFFFF; }
             #connectedBadge { background-color: #233644; color: #0084FF; border-radius: 12px; padding: 4px 12px; font-weight: 700; }
+            #leaveChatBtn { background-color: #383A40; color: #DBDEE1; border: 1px solid #4E5058; border-radius: 14px; padding: 6px 12px; font-weight: 600; }
             #disconnectBtn { background-color: #3C2224; color: #F23F43; border: none; border-radius: 14px; padding: 6px 14px; font-weight: 700; }
             #themeBtn, #attachBtn { background-color: #383A40; color: #DBDEE1; border: none; border-radius: 17px; }
             #messageInput { background-color: #383A40; border: 1.5px solid transparent; border-radius: 21px; padding: 0 16px; color: #FFFFFF; }
@@ -1062,6 +1234,12 @@ void MainWindow::onDisconnectClicked() {
     m_partnerStatusLabel->setText("Nhấp vào bạn bè bên trái để bắt đầu nhắn tin hoặc gửi file");
     if (m_connectedBadge) {
         m_connectedBadge->setVisible(false);
+    }
+    if (m_leaveChatBtn) {
+        m_leaveChatBtn->setVisible(false);
+    }
+    if (m_notifyBanner) {
+        m_notifyBanner->setVisible(false);
     }
 
     m_messageInput->clear();
