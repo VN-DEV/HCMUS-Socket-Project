@@ -526,10 +526,7 @@ void MainWindow::applyStyleSheet() {
             background-color: #E02424;
             color: #FFFFFF;
             border-radius: 11px;
-            min-width: 22px;
-            min-height: 22px;
-            max-height: 22px;
-            padding: 0 5px;
+            padding: 0px;
             font-size: 11px;
             font-weight: 700;
         }
@@ -864,6 +861,7 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
                 }
                 if (auto* badge = w->findChild<QLabel*>("unreadBadge")) {
                     badge->setText(unreadCount > 99 ? "99+" : QString::number(unreadCount));
+                    badge->setFixedSize(unreadCount > 99 ? 28 : 22, 22);
                     badge->setVisible(unreadCount > 0);
                 }
             }
@@ -913,11 +911,10 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
     QLabel* unreadBadge = new QLabel(unreadCount > 99 ? "99+" : QString::number(unreadCount), itemWidget);
     unreadBadge->setObjectName("unreadBadge");
     unreadBadge->setAlignment(Qt::AlignCenter);
-    unreadBadge->setFixedHeight(22);
-    unreadBadge->setMinimumWidth(22);
+    unreadBadge->setFixedSize(unreadCount > 99 ? 28 : 22, 22);
     unreadBadge->setStyleSheet(
         "background-color: #E02424; color: #FFFFFF; border-radius: 11px;"
-        "padding: 0 5px; font-size: 11px; font-weight: 700;");
+        "padding: 0px; font-size: 11px; font-weight: 700;");
     unreadBadge->setVisible(unreadCount > 0);
     itemLayout->addWidget(unreadBadge, 0, Qt::AlignVCenter);
 
@@ -937,6 +934,7 @@ void MainWindow::updatePeerUnreadBadge(const QString& peerKey, int unreadCount) 
             if (QWidget* w = m_peerListWidget->itemWidget(item)) {
                 if (auto* badge = w->findChild<QLabel*>("unreadBadge")) {
                     badge->setText(unreadCount > 99 ? "99+" : QString::number(unreadCount));
+                    badge->setFixedSize(unreadCount > 99 ? 28 : 22, 22);
                     badge->setVisible(unreadCount > 0);
                 }
             }
@@ -1214,7 +1212,7 @@ void MainWindow::onToggleTheme() {
             #peerListWidget::item:selected { background-color: #404249; border: 1px solid #5865F2; }
             #peerNameLabel { font-weight: 700; font-size: 13.5px; color: #FFFFFF; background: transparent; }
             #peerEndpointLabel { font-size: 11.5px; color: #949BA4; background: transparent; }
-            #unreadBadge { background-color: #E02424; color: #FFFFFF; border-radius: 11px; min-width: 22px; min-height: 22px; max-height: 22px; padding: 0 5px; font-size: 11px; font-weight: 700; }
+            #unreadBadge { background-color: #E02424; color: #FFFFFF; border-radius: 11px; padding: 0px; font-size: 11px; font-weight: 700; }
             #chatPartnerTitle { font-size: 16px; font-weight: 700; color: #FFFFFF; }
             #connectedBadge { background-color: #233644; color: #0084FF; border-radius: 12px; padding: 4px 12px; font-weight: 700; }
             #leaveChatBtn { background-color: #383A40; color: #DBDEE1; border: 1px solid #4E5058; border-radius: 14px; padding: 6px 12px; font-weight: 600; }
