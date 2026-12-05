@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QScrollBar>
+#include <QPainter>
 #include <QMetaObject>
 #include <QPointer>
 #include <chrono>
@@ -33,6 +34,36 @@ QString formatTimePoint(const std::chrono::system_clock::time_point& tp) {
         std::chrono::duration_cast<std::chrono::milliseconds>(tp.time_since_epoch()).count());
     return QDateTime::fromMSecsSinceEpoch(ms).toString("hh:mm");
 }
+
+class CircleBadgeLabel : public QLabel {
+public:
+    explicit CircleBadgeLabel(const QString& text, QWidget* parent = nullptr)
+        : QLabel(text, parent) {
+        setAlignment(Qt::AlignCenter);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor("#E02424"));
+        const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        if (width() == height()) {
+            p.drawEllipse(r);
+        } else {
+            const qreal radius = r.height() / 2.0;
+            p.drawRoundedRect(r, radius, radius);
+        }
+        p.setPen(Qt::white);
+        QFont f("Segoe UI");
+        f.setPixelSize(11);
+        f.setBold(true);
+        p.setFont(f);
+        p.drawText(rect(), Qt::AlignCenter, text());
+    }
+};
 
 } // namespace
 
@@ -908,13 +939,9 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
     textLayout->addWidget(endpointLabel);
     itemLayout->addLayout(textLayout, 1);
 
-    QLabel* unreadBadge = new QLabel(unreadCount > 99 ? "99+" : QString::number(unreadCount), itemWidget);
+    QLabel* unreadBadge = new CircleBadgeLabel(unreadCount > 99 ? "99+" : QString::number(unreadCount), itemWidget);
     unreadBadge->setObjectName("unreadBadge");
-    unreadBadge->setAlignment(Qt::AlignCenter);
     unreadBadge->setFixedSize(unreadCount > 99 ? 28 : 22, 22);
-    unreadBadge->setStyleSheet(
-        "background-color: #E02424; color: #FFFFFF; border-radius: 11px;"
-        "padding: 0px; font-size: 11px; font-weight: 700;");
     unreadBadge->setVisible(unreadCount > 0);
     itemLayout->addWidget(unreadBadge, 0, Qt::AlignVCenter);
 
