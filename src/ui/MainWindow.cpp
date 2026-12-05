@@ -523,10 +523,13 @@ void MainWindow::applyStyleSheet() {
         }
 
         #unreadBadge {
-            background-color: #0084FF;
+            background-color: #E02424;
             color: #FFFFFF;
-            border-radius: 10px;
-            padding: 2px 7px;
+            border-radius: 11px;
+            min-width: 22px;
+            min-height: 22px;
+            max-height: 22px;
+            padding: 0 5px;
             font-size: 11px;
             font-weight: 700;
         }
@@ -860,7 +863,7 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
                     epLbl->setText(endpointWithStatus);
                 }
                 if (auto* badge = w->findChild<QLabel*>("unreadBadge")) {
-                    badge->setText(QString::number(unreadCount));
+                    badge->setText(unreadCount > 99 ? "99+" : QString::number(unreadCount));
                     badge->setVisible(unreadCount > 0);
                 }
             }
@@ -880,7 +883,8 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
     newItem->setSizeHint(QSize(260, 56));
 
     QWidget* itemWidget = new QWidget();
-    itemWidget->setStyleSheet("background: transparent;");
+    itemWidget->setObjectName("peerItemWidget");
+    itemWidget->setStyleSheet("#peerItemWidget { background: transparent; }");
     QHBoxLayout* itemLayout = new QHBoxLayout(itemWidget);
     itemLayout->setContentsMargins(8, 4, 8, 4);
     itemLayout->setSpacing(10);
@@ -906,11 +910,16 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
     textLayout->addWidget(endpointLabel);
     itemLayout->addLayout(textLayout, 1);
 
-    QLabel* unreadBadge = new QLabel(QString::number(unreadCount), itemWidget);
+    QLabel* unreadBadge = new QLabel(unreadCount > 99 ? "99+" : QString::number(unreadCount), itemWidget);
     unreadBadge->setObjectName("unreadBadge");
     unreadBadge->setAlignment(Qt::AlignCenter);
+    unreadBadge->setFixedHeight(22);
+    unreadBadge->setMinimumWidth(22);
+    unreadBadge->setStyleSheet(
+        "background-color: #E02424; color: #FFFFFF; border-radius: 11px;"
+        "padding: 0 5px; font-size: 11px; font-weight: 700;");
     unreadBadge->setVisible(unreadCount > 0);
-    itemLayout->addWidget(unreadBadge);
+    itemLayout->addWidget(unreadBadge, 0, Qt::AlignVCenter);
 
     m_peerListWidget->setItemWidget(newItem, itemWidget);
 
@@ -927,7 +936,7 @@ void MainWindow::updatePeerUnreadBadge(const QString& peerKey, int unreadCount) 
         if (item->data(Qt::UserRole).toString() == peerKey) {
             if (QWidget* w = m_peerListWidget->itemWidget(item)) {
                 if (auto* badge = w->findChild<QLabel*>("unreadBadge")) {
-                    badge->setText(QString::number(unreadCount));
+                    badge->setText(unreadCount > 99 ? "99+" : QString::number(unreadCount));
                     badge->setVisible(unreadCount > 0);
                 }
             }
@@ -1081,6 +1090,7 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
     const std::string peerKeyUtf8 = m_currentPeerKey.toUtf8().toStdString();
     m_chatManager.setPeerDisplayName(peerKeyUtf8, m_currentPeerName.toUtf8().toStdString());
     m_chatManager.selectPartner(peerKeyUtf8);
+    updatePeerUnreadBadge(m_currentPeerKey, 0);
 
     const QString statusText = (status == "away") ? "Bận" : "Trực tuyến";
     m_partnerHeaderLabel->setText("Trò chuyện cùng " + m_currentPeerName);
@@ -1204,7 +1214,7 @@ void MainWindow::onToggleTheme() {
             #peerListWidget::item:selected { background-color: #404249; border: 1px solid #5865F2; }
             #peerNameLabel { font-weight: 700; font-size: 13.5px; color: #FFFFFF; background: transparent; }
             #peerEndpointLabel { font-size: 11.5px; color: #949BA4; background: transparent; }
-            #unreadBadge { background-color: #5865F2; color: #FFFFFF; border-radius: 10px; padding: 2px 7px; font-size: 11px; font-weight: 700; }
+            #unreadBadge { background-color: #E02424; color: #FFFFFF; border-radius: 11px; min-width: 22px; min-height: 22px; max-height: 22px; padding: 0 5px; font-size: 11px; font-weight: 700; }
             #chatPartnerTitle { font-size: 16px; font-weight: 700; color: #FFFFFF; }
             #connectedBadge { background-color: #233644; color: #0084FF; border-radius: 12px; padding: 4px 12px; font-weight: 700; }
             #leaveChatBtn { background-color: #383A40; color: #DBDEE1; border: 1px solid #4E5058; border-radius: 14px; padding: 6px 12px; font-weight: 600; }
