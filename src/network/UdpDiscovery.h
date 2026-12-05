@@ -47,14 +47,27 @@ public:
     // Lấy danh sách các bạn bè đang online (được bảo vệ an toàn đa luồng bằng mutex)
     std::vector<Peer> getOnlinePeers();
 
+    // Thêm địa chỉ IP mục tiêu để gửi kèm gói HELLO unicast (hữu ích khi Wi-Fi chặn broadcast)
+    void addUnicastTarget(const std::string& ip);
+
+    // Lấy địa chỉ IPv4 LAN chính của máy hiện tại (ví dụ: 192.168.1.9)
+    static std::string getLocalLanIp();
+
 private:
+    struct InterfaceEndpoint {
+        std::string localIp;
+        std::string broadcastIp;
+    };
+
     // Các hàm vòng lặp chạy trên luồng riêng (Worker Threads)
     void broadcastLoop(); // Luồng gửi broadcast mỗi 2s
     void listenLoop();    // Luồng lắng nghe gói UDP
     void timeoutLoop();   // Luồng kiểm tra timeout 10s
 
     // Tiện ích mạng phát hiện IP và địa chỉ Broadcast mạng LAN
-    std::vector<std::string> getBroadcastAddresses();
+    static std::vector<InterfaceEndpoint> getActiveInterfaces();
+    static void disableUdpConnReset(SOCKET sock);
+    void joinMulticastGroups(SOCKET recvSock);
     bool isLocalAddress(const std::string& ip);
     void sendPresencePacket();
 
@@ -64,6 +77,14 @@ private:
     std::string m_myStatus = "online";
     int m_udpPort = 9999;
     mutable std::mutex m_infoMutex;
+
+    // Danh sách IP unicast bổ sung (khi mạng Wi-Fi chặn broadcast L2)
+    std::vector<std::string> m_unicastTargets;
+    std::mutex m_unicastMutex;
+
+    // Danh sách IP card mạng đã join nhóm multicast
+    std::vector<std::string> m_joinedMulticastIfs;
+    std::mutex m_mcastMutex;
 
     // Sockets và cờ trạng thái
     std::atomic<SOCKET> m_sendSocket{INVALID_SOCKET};

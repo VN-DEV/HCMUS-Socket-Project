@@ -4,8 +4,10 @@
 #include <QHBoxLayout>
 #include <QSplitter>
 #include <QFileDialog>
+#include <QInputDialog>
 #include <QMessageBox>
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QScrollBar>
 #include <QMetaObject>
@@ -44,6 +46,15 @@ MainWindow::MainWindow(QWidget* parent)
     setupBackendCallbacks();
     applyStyleSheet();
 
+    // Dam bao file tai ve luon luu vao thu muc downloads/ goc ngay ca khi chay qua runtime/
+    QDir curDir = QDir::current();
+    if (curDir.dirName().compare("runtime", Qt::CaseInsensitive) == 0 &&
+        QFileInfo::exists(curDir.filePath("../lan_chat.exe"))) {
+        m_chatManager.setDownloadDir(curDir.absoluteFilePath("../downloads").toUtf8().toStdString());
+    } else {
+        m_chatManager.setDownloadDir(curDir.absoluteFilePath("downloads").toUtf8().toStdString());
+    }
+
     m_refreshTimer = new QTimer(this);
     connect(m_refreshTimer, &QTimer::timeout, this, &MainWindow::onRefreshPeerList);
     m_refreshTimer->start(1000);
@@ -73,6 +84,7 @@ void MainWindow::setupBackendCallbacks() {
             const int colonIdx = qKey.lastIndexOf(':');
             const QString qIp = (colonIdx > 0) ? qKey.left(colonIdx) : qKey;
             const int unread = self->m_chatManager.getUnreadCount(peerKey);
+            self->m_UdpDiscovery.addUnicastTarget(qIp.toStdString());
             self->addOrUpdatePeer(qName, qIp, port, "online", unread);
         }, Qt::QueuedConnection);
     };
@@ -146,6 +158,11 @@ void MainWindow::setupBackendCallbacks() {
 }
 
 void MainWindow::onRefreshPeerList() {
+    if (m_myEndpointLabel && m_myTcpPort > 0) {
+        const QString localIp = QString::fromStdString(UdpDiscovery::getLocalLanIp());
+        m_myEndpointLabel->setText(localIp + ":" + QString::number(m_myTcpPort));
+    }
+
     auto peers = m_UdpDiscovery.getOnlinePeers();
 
     std::set<QString> activeKeys;
@@ -222,9 +239,21 @@ void MainWindow::setupUi() {
 
     leftLayout->addWidget(userCard);
 
+    QHBoxLayout* peerHeaderRow = new QHBoxLayout();
+    peerHeaderRow->setContentsMargins(0, 0, 0, 0);
     m_peerCountLabel = new QLabel("Bạn bè trong mạng LAN  <font color='#0084FF'><b>(0)</b></font>", leftPanel);
     m_peerCountLabel->setObjectName("peerCountLabel");
-    leftLayout->addWidget(m_peerCountLabel);
+
+    m_connectIpBtn = new QPushButton("+ IP", leftPanel);
+    m_connectIpBtn->setObjectName("connectIpBtn");
+    m_connectIpBtn->setToolTip("Kết nối trực tiếp theo IP:Port nếu Wi-Fi chặn broadcast");
+    m_connectIpBtn->setFixedHeight(24);
+    m_connectIpBtn->setCursor(Qt::PointingHandCursor);
+
+    peerHeaderRow->addWidget(m_peerCountLabel);
+    peerHeaderRow->addStretch(1);
+    peerHeaderRow->addWidget(m_connectIpBtn);
+    leftLayout->addLayout(peerHeaderRow);
 
     m_peerListWidget = new QListWidget(leftPanel);
     m_peerListWidget->setObjectName("peerListWidget");
@@ -346,6 +375,7 @@ void MainWindow::setupUi() {
     connect(m_sendFileBtn, &QPushButton::clicked, this, &MainWindow::onSendFileClicked);
     connect(m_peerListWidget, &QListWidget::itemClicked, this, &MainWindow::onPeerSelected);
     connect(m_disconnectBtn, &QPushButton::clicked, this, &MainWindow::onDisconnectClicked);
+    connect(m_connectIpBtn, &QPushButton::clicked, this, &MainWindow::onConnectIpClicked);
     connect(m_statusCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onStatusChanged);
 }
 
@@ -399,6 +429,20 @@ void MainWindow::applyStyleSheet() {
             font-weight: 700;
             color: #050505;
             padding-left: 2px;
+        }
+
+        #connectIpBtn {
+            background-color: #EBF5FF;
+            color: #0084FF;
+            border: 1px solid #90CDF4;
+            border-radius: 10px;
+            padding: 2px 10px;
+            font-size: 11.5px;
+            font-weight: 700;
+        }
+
+        #connectIpBtn:hover {
+            background-color: #D6EBFF;
         }
 
         #peerListWidget {
@@ -643,9 +687,10 @@ void MainWindow::setMyProfile(const QString& name, const QString& ip, int port) 
         m_myTcpPort = m_tcpServer.getPort();
     }
 
-    setWindowTitle(QString("HCMUS P2P LAN Chat & File Sharing - %1 (Port: %2)").arg(name).arg(m_myTcpPort));
+    const QString localIp = QString::fromStdString(UdpDiscovery::getLocalLanIp());
+    setWindowTitle(QString("HCMUS P2P LAN Chat & File Sharing - %1 (%2:%3)").arg(name).arg(localIp).arg(m_myTcpPort));
     if (m_myProfileLabel) m_myProfileLabel->setText(name);
-    if (m_myEndpointLabel) m_myEndpointLabel->setText("Port: " + QString::number(m_myTcpPort));
+    if (m_myEndpointLabel) m_myEndpointLabel->setText(localIp + ":" + QString::number(m_myTcpPort));
 
     const std::string utf8Name = m_myName.toUtf8().toStdString();
     m_chatManager.setMyInfo(utf8Name, m_myTcpPort);
@@ -657,6 +702,55 @@ void MainWindow::setMyProfile(const QString& name, const QString& ip, int port) 
 void MainWindow::onStatusChanged(int index) {
     const std::string status = (index == 1) ? "away" : "online";
     m_UdpDiscovery.setStatus(status);
+}
+
+void MainWindow::onConnectIpClicked() {
+    bool ok = false;
+    const QString input = QInputDialog::getText(
+        this,
+        "Kết nối trực tiếp qua IP",
+        "Nhập địa chỉ IP:Port của máy bạn bè (ví dụ 10.232.6.68:5001):",
+        QLineEdit::Normal,
+        "",
+        &ok
+    ).trimmed();
+
+    if (!ok || input.isEmpty()) {
+        return;
+    }
+
+    const int colonIdx = input.lastIndexOf(':');
+    if (colonIdx <= 0 || colonIdx + 1 >= input.size()) {
+        QMessageBox::warning(this, "Định dạng không hợp lệ", "Vui lòng nhập đúng định dạng IP:Port (ví dụ: 192.168.1.15:5001).");
+        return;
+    }
+
+    const QString ip = input.left(colonIdx).trimmed();
+    bool portOk = false;
+    const int port = input.mid(colonIdx + 1).trimmed().toInt(&portOk);
+    if (!portOk || port < 1 || port > 65535) {
+        QMessageBox::warning(this, "Cổng không hợp lệ", "Cổng TCP phải nằm trong khoảng 1 đến 65535.");
+        return;
+    }
+
+    m_UdpDiscovery.addUnicastTarget(ip.toStdString());
+
+    TcpConnection* conn = m_chatManager.getOrCreateConnection(ip.toStdString(), port);
+    if (!conn) {
+        QMessageBox::warning(
+            this,
+            "Không thể kết nối",
+            QString("Không thể kết nối TCP tới %1:%2.\n\n"
+                    "Nếu 2 máy đang dùng Wi-Fi trường học (chặn kết nối giữa các máy), hãy thử dùng Điểm phát sóng di động (Hotspot) điện thoại và kiểm tra Windows Firewall.")
+                .arg(ip)
+                .arg(port)
+        );
+        return;
+    }
+
+    const QString peerName = QString::fromUtf8(conn->getPeerName().c_str());
+    const QString displayName = (peerName.isEmpty() || peerName == "Unknown") ? ip : peerName;
+    addOrUpdatePeer(displayName, ip, port, "online", 0);
 }
 
 void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int port, const QString& status, int unreadCount) {
@@ -933,6 +1027,7 @@ void MainWindow::onToggleTheme() {
             #myProfilePort, #statusTitle, #chatPartnerSubtitle { font-size: 12px; color: #949BA4; }
             #statusCombo { background-color: #313338; border: 1px solid #1F2023; border-radius: 8px; color: #DBDEE1; padding: 4px 8px; }
             #peerCountLabel { font-size: 13px; font-weight: 700; color: #DBDEE1; }
+            #connectIpBtn { background-color: #233644; color: #0084FF; border: 1px solid #0084FF; border-radius: 10px; padding: 2px 10px; font-size: 11.5px; font-weight: 700; }
             #peerListWidget::item { border-radius: 10px; padding: 8px 10px; margin-bottom: 4px; }
             #peerListWidget::item:hover { background-color: #35373C; }
             #peerListWidget::item:selected { background-color: #404249; border: 1px solid #5865F2; }

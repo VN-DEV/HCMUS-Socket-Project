@@ -3,44 +3,24 @@
 #include <iostream>
 #include <algorithm>
 
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
+namespace {
+
+constexpr const char* kDiscoveryMulticastGroup = "239.255.42.99";
+
+} // namespace
+
 /*
  * ============================================================================
- * TẬP TIN: src/network/UdpDiscovery.cpp
- * NGƯỜI PHỤ TRÁCH: Nguyễn Mạnh Trí
- * 
- * HƯỚNG DẪN HIỆN THỰC CHI TIẾT:
- * 
- * 1. Hàm start():
- *    - Tạo sendSocket: socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP).
- *    - Bật cờ SO_BROADCAST bằng setsockopt.
- *    - Tạo recvSocket, bật cờ SO_REUSEADDR bằng setsockopt.
- *    - Bind recvSocket vào cổng udpPort (9999) với địa chỉ INADDR_ANY.
- *    - Đặt m_running = true và khởi chạy 3 luồng: broadcastThread, listenThread, timeoutThread.
- * 
- * 2. Hàm stop():
- *    - Đặt m_running = false.
- *    - Đóng sendSocket và recvSocket bằng closesocket().
- *    - Chờ (join) cả 3 luồng kết thúc nếu joinable.
- *    - Dùng lock_guard<mutex> để xóa sạch map m_peers.
- * 
- * 3. Hàm broadcastLoop():
- *    - Vòng lặp while(m_running):
- *      + Tạo gói tin bằng Protocol::buildUdpHello(m_myName, m_myTcpPort, m_myStatus).
- *      + Gửi qua sendto() tới "255.255.255.255" và "127.255.255.255".
- *      + Ngủ 3 giây: std::this_thread::sleep_for(std::chrono::seconds(3)).
- * 
- * 4. Hàm listenLoop():
- *    - Vòng lặp while(m_running):
- *      + Nhận gói qua recvfrom().
- *      + Bóc tách bằng Protocol::parseUdpHello().
- *      + Lấy địa chỉ IP người gửi bằng inet_ntop().
- *      + Bỏ qua nếu là chính máy mình phát ra (trùng port và trùng IP).
- *      + Dùng lock_guard<mutex> để thêm hoặc cập nhật peer vào m_peers với lastSeen = now().
- * 
- * 5. Hàm timeoutLoop():
- *    - Vòng lặp while(m_running):
- *      + Ngủ 1 giây.
- *      + Dùng lock_guard<mutex> duyệt m_peers, xóa các peer có (now - lastSeen > 10s).
+ * TAP TIN: src/network/UdpDiscovery.cpp
+ * NGUOI PHU TRACH: Nguyen Manh Tri
+ *
+ * MO TA:
+ * Phat hien ban be trong mang LAN qua UDP Broadcast tren moi card mang IPv4
+ * dang hoat dong ket hop UDP Multicast (239.255.42.99) va unicast fallback.
  * ============================================================================
  */
 
@@ -48,6 +28,110 @@ UdpDiscovery::UdpDiscovery() {}
 
 UdpDiscovery::~UdpDiscovery() {
     stop();
+}
+
+void UdpDiscovery::disableUdpConnReset(SOCKET sock) {
+    if (sock == INVALID_SOCKET) {
+        return;
+    }
+    BOOL newBehavior = FALSE;
+    DWORD bytesReturned = 0;
+    WSAIoctl(sock, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+             nullptr, 0, &bytesReturned, nullptr, nullptr);
+}
+
+std::vector<UdpDiscovery::InterfaceEndpoint> UdpDiscovery::getActiveInterfaces() {
+    std::vector<InterfaceEndpoint> result;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s == INVALID_SOCKET) {
+        return result;
+    }
+
+    INTERFACE_INFO ifList[64]{};
+    DWORD bytesReturned = 0;
+    if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, nullptr, 0, ifList, sizeof(ifList),
+                 &bytesReturned, nullptr, nullptr) == 0) {
+        const int numIf = static_cast<int>(bytesReturned / sizeof(INTERFACE_INFO));
+        for (int i = 0; i < numIf; ++i) {
+            if (!(ifList[i].iiFlags & IFF_UP)) continue;
+            if (ifList[i].iiFlags & IFF_LOOPBACK) continue;
+
+            const auto* pAddr = reinterpret_cast<const sockaddr_in*>(&ifList[i].iiAddress);
+            const auto* pMask = reinterpret_cast<const sockaddr_in*>(&ifList[i].iiNetmask);
+            const u_long ip = pAddr->sin_addr.s_addr;
+            const u_long mask = pMask->sin_addr.s_addr;
+            if (ip == 0 || ip == htonl(INADDR_LOOPBACK)) continue;
+
+            const u_long bcast = ip | (~mask);
+            in_addr bcastAddr{};
+            bcastAddr.s_addr = bcast;
+
+            char ipStr[INET_ADDRSTRLEN]{};
+            char bcastStr[INET_ADDRSTRLEN]{};
+            if (inet_ntop(AF_INET, &pAddr->sin_addr, ipStr, sizeof(ipStr)) &&
+                inet_ntop(AF_INET, &bcastAddr, bcastStr, sizeof(bcastStr))) {
+                const std::string localIp(ipStr);
+                const std::string broadcastIp(bcastStr);
+                if (localIp == "127.0.0.1" || broadcastIp == "127.255.255.255") continue;
+                bool exists = false;
+                for (const auto& ep : result) {
+                    if (ep.localIp == localIp) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    result.push_back({localIp, broadcastIp});
+                }
+            }
+        }
+    }
+    closesocket(s);
+    return result;
+}
+
+std::string UdpDiscovery::getLocalLanIp() {
+    auto ifs = getActiveInterfaces();
+    if (!ifs.empty()) {
+        return ifs.front().localIp;
+    }
+    return "127.0.0.1";
+}
+
+void UdpDiscovery::joinMulticastGroups(SOCKET recvSock) {
+    if (recvSock == INVALID_SOCKET) {
+        return;
+    }
+    auto ifs = getActiveInterfaces();
+    std::lock_guard<std::mutex> lock(m_mcastMutex);
+    for (const auto& ep : ifs) {
+        if (std::find(m_joinedMulticastIfs.begin(), m_joinedMulticastIfs.end(), ep.localIp) != m_joinedMulticastIfs.end()) {
+            continue;
+        }
+        ip_mreq mreq{};
+        if (inet_pton(AF_INET, kDiscoveryMulticastGroup, &mreq.imr_multiaddr) == 1 &&
+            inet_pton(AF_INET, ep.localIp.c_str(), &mreq.imr_interface) == 1) {
+            if (setsockopt(recvSock, IPPROTO_IP, IP_ADD_MEMBERSHIP,
+                           reinterpret_cast<const char*>(&mreq), sizeof(mreq)) == 0) {
+                m_joinedMulticastIfs.push_back(ep.localIp);
+            }
+        }
+    }
+}
+
+void UdpDiscovery::addUnicastTarget(const std::string& ip) {
+    if (ip.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_unicastMutex);
+        if (std::find(m_unicastTargets.begin(), m_unicastTargets.end(), ip) == m_unicastTargets.end()) {
+            m_unicastTargets.push_back(ip);
+        }
+    }
+    if (m_running.load()) {
+        sendPresencePacket();
+    }
 }
 
 void UdpDiscovery::setStatus(const std::string& newStatus) {
@@ -82,6 +166,10 @@ bool UdpDiscovery::start(const std::string& myName, int myTcpPort, const std::st
         m_myStatus = status;
         m_udpPort = udpPort;
     }
+    {
+        std::lock_guard<std::mutex> lock(m_mcastMutex);
+        m_joinedMulticastIfs.clear();
+    }
 
     SOCKET sendSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     SOCKET recvSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -91,20 +179,25 @@ bool UdpDiscovery::start(const std::string& myName, int myTcpPort, const std::st
         return false;
     }
 
+    disableUdpConnReset(sendSock);
+    disableUdpConnReset(recvSock);
+
     BOOL bOpt = TRUE;
-    setsockopt(sendSock, SOL_SOCKET, SO_BROADCAST, (const char*)&bOpt, sizeof(bOpt));
+    setsockopt(sendSock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bOpt), sizeof(bOpt));
     BOOL rOpt = TRUE;
-    setsockopt(recvSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&rOpt, sizeof(rOpt));
+    setsockopt(recvSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&rOpt), sizeof(rOpt));
 
     sockaddr_in recvAddr{};
     recvAddr.sin_family = AF_INET;
     recvAddr.sin_port = htons(static_cast<u_short>(udpPort));
     recvAddr.sin_addr.s_addr = INADDR_ANY;
-    if (bind(recvSock, (sockaddr*)&recvAddr, sizeof(recvAddr)) == SOCKET_ERROR) {
+    if (bind(recvSock, reinterpret_cast<sockaddr*>(&recvAddr), sizeof(recvAddr)) == SOCKET_ERROR) {
         closesocket(sendSock);
         closesocket(recvSock);
         return false;
     }
+
+    joinMulticastGroups(recvSock);
 
     m_sendSocket.store(sendSock);
     m_recvSocket.store(recvSock);
@@ -139,72 +232,24 @@ void UdpDiscovery::stop() {
     if (m_listenThread.joinable()) m_listenThread.join();
     if (m_timeoutThread.joinable()) m_timeoutThread.join();
 
-    std::lock_guard<std::mutex> lock(m_peersMutex);
-    m_peers.clear();
-}
-
-std::vector<std::string> UdpDiscovery::getBroadcastAddresses() {
-    std::vector<std::string> bcastAddrs;
-    bcastAddrs.push_back("255.255.255.255");
-
-    bool hasNonLoopback = false;
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s != INVALID_SOCKET) {
-        INTERFACE_INFO ifList[20];
-        DWORD bytesReturned = 0;
-        if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0, ifList, sizeof(ifList), &bytesReturned, NULL, NULL) == 0) {
-            int numIf = bytesReturned / sizeof(INTERFACE_INFO);
-            for (int i = 0; i < numIf; ++i) {
-                if (!(ifList[i].iiFlags & IFF_UP)) continue;
-                if (ifList[i].iiFlags & IFF_LOOPBACK) continue;
-                sockaddr_in* pAddr = (sockaddr_in*)&(ifList[i].iiAddress);
-                sockaddr_in* pMask = (sockaddr_in*)&(ifList[i].iiNetmask);
-                u_long ip = pAddr->sin_addr.s_addr;
-                u_long mask = pMask->sin_addr.s_addr;
-                u_long bcast = ip | (~mask);
-                in_addr bcastAddr;
-                bcastAddr.s_addr = bcast;
-                char bcastStr[32];
-                if (inet_ntop(AF_INET, &bcastAddr, bcastStr, sizeof(bcastStr))) {
-                    std::string str(bcastStr);
-                    if (str == "127.255.255.255") continue;
-                    hasNonLoopback = true;
-                    if (std::find(bcastAddrs.begin(), bcastAddrs.end(), str) == bcastAddrs.end()) {
-                        bcastAddrs.push_back(str);
-                    }
-                }
-            }
-        }
-        closesocket(s);
+    {
+        std::lock_guard<std::mutex> lock(m_mcastMutex);
+        m_joinedMulticastIfs.clear();
     }
-    if (!hasNonLoopback) {
-        bcastAddrs.push_back("127.255.255.255");
-        bcastAddrs.push_back("127.0.0.1");
+    {
+        std::lock_guard<std::mutex> lock(m_peersMutex);
+        m_peers.clear();
     }
-    return bcastAddrs;
 }
 
 bool UdpDiscovery::isLocalAddress(const std::string& ip) {
     if (ip == "127.0.0.1" || ip == "localhost") return true;
 
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-    if (s != INVALID_SOCKET) {
-        INTERFACE_INFO ifList[20];
-        DWORD bytesReturned = 0;
-        if (WSAIoctl(s, SIO_GET_INTERFACE_LIST, NULL, 0, ifList, sizeof(ifList), &bytesReturned, NULL, NULL) == 0) {
-            int numIf = bytesReturned / sizeof(INTERFACE_INFO);
-            for (int i = 0; i < numIf; ++i) {
-                sockaddr_in* pAddr = (sockaddr_in*)&(ifList[i].iiAddress);
-                char ifIp[32];
-                if (inet_ntop(AF_INET, &(pAddr->sin_addr), ifIp, sizeof(ifIp))) {
-                    if (ip == ifIp) {
-                        closesocket(s);
-                        return true;
-                    }
-                }
-            }
+    auto ifs = getActiveInterfaces();
+    for (const auto& ep : ifs) {
+        if (ep.localIp == ip) {
+            return true;
         }
-        closesocket(s);
     }
     return false;
 }
@@ -221,25 +266,110 @@ void UdpDiscovery::sendPresencePacket() {
         udpPort = m_udpPort;
     }
 
-    std::string packet = Protocol::buildUdpHello(myName, myTcpPort, myStatus);
-    auto bcastAddrs = getBroadcastAddresses();
+    const std::string packet = Protocol::buildUdpHello(myName, myTcpPort, myStatus);
+    const auto ifs = getActiveInterfaces();
+
+    std::vector<std::string> unicastCopy;
+    {
+        std::lock_guard<std::mutex> uLock(m_unicastMutex);
+        unicastCopy = m_unicastTargets;
+    }
 
     std::lock_guard<std::mutex> sendLock(m_sendMutex);
-    SOCKET sendSock = m_sendSocket.load();
-    if (sendSock == INVALID_SOCKET || !m_running.load()) {
+    if (!m_running.load()) {
         return;
     }
-    for (const auto& bcastIp : bcastAddrs) {
-        sockaddr_in broadcastAddr{};
-        broadcastAddr.sin_family = AF_INET;
-        broadcastAddr.sin_port = htons(static_cast<u_short>(udpPort));
-        broadcastAddr.sin_addr.s_addr = inet_addr(bcastIp.c_str());
-        sendto(sendSock, packet.c_str(), (int)packet.length(), 0, (sockaddr*)&broadcastAddr, sizeof(broadcastAddr));
+
+    if (!ifs.empty()) {
+        // Gui qua TUNG card mang IPv4 dang hoat dong de tranh Windows dinh tuyen nham vao card ao
+        for (const auto& ep : ifs) {
+            SOCKET ifSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (ifSock == INVALID_SOCKET) {
+                continue;
+            }
+            disableUdpConnReset(ifSock);
+            BOOL bOpt = TRUE;
+            setsockopt(ifSock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&bOpt), sizeof(bOpt));
+
+            sockaddr_in bindAddr{};
+            bindAddr.sin_family = AF_INET;
+            bindAddr.sin_port = 0;
+            if (inet_pton(AF_INET, ep.localIp.c_str(), &bindAddr.sin_addr) == 1 &&
+                bind(ifSock, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == 0) {
+
+                // 1. Global Broadcast tren dung card mang nay (255.255.255.255)
+                sockaddr_in globalBcast{};
+                globalBcast.sin_family = AF_INET;
+                globalBcast.sin_port = htons(static_cast<u_short>(udpPort));
+                globalBcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+                sendto(ifSock, packet.c_str(), static_cast<int>(packet.length()), 0,
+                       reinterpret_cast<sockaddr*>(&globalBcast), sizeof(globalBcast));
+
+                // 2. Directed Subnet Broadcast cua card mang nay (vi du 192.168.1.255)
+                sockaddr_in subnetBcast{};
+                subnetBcast.sin_family = AF_INET;
+                subnetBcast.sin_port = htons(static_cast<u_short>(udpPort));
+                if (inet_pton(AF_INET, ep.broadcastIp.c_str(), &subnetBcast.sin_addr) == 1) {
+                    sendto(ifSock, packet.c_str(), static_cast<int>(packet.length()), 0,
+                           reinterpret_cast<sockaddr*>(&subnetBcast), sizeof(subnetBcast));
+                }
+
+                // 3. UDP Multicast noi bo (239.255.42.99) de vuot qua cac AP chan broadcast
+                in_addr mcastIf = bindAddr.sin_addr;
+                setsockopt(ifSock, IPPROTO_IP, IP_MULTICAST_IF,
+                           reinterpret_cast<const char*>(&mcastIf), sizeof(mcastIf));
+                unsigned char ttl = 1;
+                setsockopt(ifSock, IPPROTO_IP, IP_MULTICAST_TTL,
+                           reinterpret_cast<const char*>(&ttl), sizeof(ttl));
+                unsigned char loop = 1;
+                setsockopt(ifSock, IPPROTO_IP, IP_MULTICAST_LOOP,
+                           reinterpret_cast<const char*>(&loop), sizeof(loop));
+
+                sockaddr_in mcastAddr{};
+                mcastAddr.sin_family = AF_INET;
+                mcastAddr.sin_port = htons(static_cast<u_short>(udpPort));
+                if (inet_pton(AF_INET, kDiscoveryMulticastGroup, &mcastAddr.sin_addr) == 1) {
+                    sendto(ifSock, packet.c_str(), static_cast<int>(packet.length()), 0,
+                           reinterpret_cast<sockaddr*>(&mcastAddr), sizeof(mcastAddr));
+                }
+            }
+            closesocket(ifSock);
+        }
+    } else {
+        // Che do offline (khong co card mang LAN/Wi-Fi): gui qua loopback de test nhieu cua so
+        SOCKET sendSock = m_sendSocket.load();
+        if (sendSock != INVALID_SOCKET) {
+            const char* loopbackTargets[] = {"127.255.255.255", "127.0.0.1"};
+            for (const char* target : loopbackTargets) {
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(static_cast<u_short>(udpPort));
+                if (inet_pton(AF_INET, target, &addr.sin_addr) == 1) {
+                    sendto(sendSock, packet.c_str(), static_cast<int>(packet.length()), 0,
+                           reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+                }
+            }
+        }
+    }
+
+    // Gui kem unicast HELLO toi cac IP ban be da nhap tay (neu Wi-Fi chan broadcast)
+    SOCKET sendSock = m_sendSocket.load();
+    if (sendSock != INVALID_SOCKET && !unicastCopy.empty()) {
+        for (const auto& ip : unicastCopy) {
+            sockaddr_in uAddr{};
+            uAddr.sin_family = AF_INET;
+            uAddr.sin_port = htons(static_cast<u_short>(udpPort));
+            if (inet_pton(AF_INET, ip.c_str(), &uAddr.sin_addr) == 1) {
+                sendto(sendSock, packet.c_str(), static_cast<int>(packet.length()), 0,
+                       reinterpret_cast<sockaddr*>(&uAddr), sizeof(uAddr));
+            }
+        }
     }
 }
 
 void UdpDiscovery::broadcastLoop() {
     while (m_running.load()) {
+        joinMulticastGroups(m_recvSocket.load());
         sendPresencePacket();
         std::unique_lock<std::mutex> cvLock(m_cvMutex);
         m_cv.wait_for(cvLock, std::chrono::seconds(2), [this]() { return !m_running.load(); });
@@ -256,14 +386,28 @@ void UdpDiscovery::listenLoop() {
         sockaddr_in senderAddr{};
         int senderLen = sizeof(senderAddr);
 
-        int bytesRecv = recvfrom(recvSock, buffer, sizeof(buffer) - 1, 0, (sockaddr*)&senderAddr, &senderLen);
-        if (bytesRecv <= 0) {
-            break;
+        int bytesRecv = recvfrom(recvSock, buffer, sizeof(buffer) - 1, 0,
+                                 reinterpret_cast<sockaddr*>(&senderAddr), &senderLen);
+        if (bytesRecv == SOCKET_ERROR) {
+            if (!m_running.load()) {
+                break;
+            }
+            const int err = WSAGetLastError();
+            if (err == WSAEINTR || err == WSAENOTSOCK || err == WSAEINVAL) {
+                break;
+            }
+            // Bo qua loi tam thoi tren UDP (nhu WSAECONNRESET 10054, WSAEMSGSIZE) de khong chet luong nghe
+            continue;
+        }
+        if (bytesRecv == 0) {
+            continue;
         }
         buffer[bytesRecv] = '\0';
 
-        char senderIp[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &(senderAddr.sin_addr), senderIp, sizeof(senderIp));
+        char senderIp[INET_ADDRSTRLEN]{};
+        if (!inet_ntop(AF_INET, &(senderAddr.sin_addr), senderIp, sizeof(senderIp))) {
+            continue;
+        }
         std::string peerName, peerStatus;
         int peerTcpPort = 0;
         if (!Protocol::parseUdpHello(buffer, peerName, peerTcpPort, peerStatus)) {

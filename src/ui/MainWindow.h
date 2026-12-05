@@ -60,6 +60,7 @@ private slots:
     void onPeerSelected(QListWidgetItem* item);
     void onRefreshPeerList();
     void onStatusChanged(int index);
+    void onConnectIpClicked();
     void onToggleTheme();
     void onDisconnectClicked();
 
@@ -77,6 +78,7 @@ private:
     QLabel* m_myEndpointLabel = nullptr;
     QComboBox* m_statusCombo = nullptr;
     QLabel* m_peerCountLabel = nullptr;
+    QPushButton* m_connectIpBtn = nullptr;
     QListWidget* m_peerListWidget = nullptr;
 
     // Cac thanh phan cot phai (Chat Area)
