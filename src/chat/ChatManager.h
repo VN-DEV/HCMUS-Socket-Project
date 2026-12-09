@@ -19,11 +19,11 @@
  * NGUOI PHU TRACH: Mai Huu Tri (Bo sung hoan thien: Do Duy Truong)
  *
  * MO TA:
- * Class nay dong vai tro la trung tam dieu phoi (Session Coordinator) cua ung dung:
+ * Lop trung tam dieu phoi phien (Session Coordinator) cua ung dung:
  * - Quan ly danh sach cac ket noi TCP dang mo voi tung ban chat (ca chieu di va den).
- * - Luu tru lich su tin nhan theo tung peer.
- * - Quan ly so tin nhan chua doc (unread count) khi nhan tin tu peer khong phai
- *   la nguoi dang mo chat hien tai.
+ * - Luu tru lich su tin nhan trong RAM theo tung peer ("IP:Port").
+ * - Quan ly so tin nhan chua doc (unread count) khi nhan tin nhan hoac tep tin
+ *   tu peer khong phai la nguoi dang mo khung chat hien tai.
  * ============================================================================
  */
 
@@ -35,44 +35,44 @@ public:
     ChatManager(const ChatManager&) = delete;
     ChatManager& operator=(const ChatManager&) = delete;
 
-    // Chon ban chat hien tai (khi click vao danh sach peer tren GUI)
+    // Chon ban chat hien tai (khi nguoi dung nhap vao danh sach peer tren giao dien)
     void selectPartner(const std::string& peerKey);
     std::string getCurrentPartnerKey() const;
 
-    // Ket noi toi peer neu chua co ket noi
+    // Lay ket noi TCP san co toi peer hoac chu dong mo ket noi moi neu chua co
     TcpConnection* getOrCreateConnection(const std::string& ip, int port);
 
     // Tiep nhan ket noi TCP den tu TcpServer::onNewConnection
     void handleIncomingConnection(SOCKET clientSock, const std::string& clientIp);
 
-    // Gui tin nhan toi ban chat hien tai
+    // Gui tin nhan van ban toi ban chat hien tai
     bool sendMessage(const std::string& text);
 
-    // Gui file toi ban chat hien tai
+    // Gui tep tin bat dong bo toi ban chat hien tai
     void sendFile(const std::string& filePath,
                   std::function<void(int percent)> onProgress,
                   std::function<void(bool success, const std::string& err)> onFinished);
 
-    // Lay lich su chat voi 1 peer
+    // Lay lich su tro chuyen voi mot peer theo khoa "IP:Port"
     std::vector<ChatMessage> getHistory(const std::string& peerKey) const;
 
-    // Lay so tin nhan chua doc tu 1 peer
+    // Lay so tin nhan chua doc tu mot peer
     int getUnreadCount(const std::string& peerKey) const;
 
-    // Kiem tra trang thai ket noi voi peer
+    // Kiem tra trang thai ket noi TCP voi mot peer
     bool isPeerConnected(const std::string& peerKey) const;
 
-    // Ngat ket noi voi 1 peer cu the hoac tat ca
+    // Ngat ket noi voi mot peer cu the hoac dong toan bo ket noi
     void disconnectPeer(const std::string& peerKey);
     void closeAllConnections();
     void clearAllData();
 
-    // Thiet lap thong tin cua ban than va thu muc tai file
+    // Thiet lap thong tin ban than va thu muc luu tep tai ve
     void setMyInfo(const std::string& name, int tcpPort);
     void setDownloadDir(const std::string& dir);
     void setPeerDisplayName(const std::string& peerKey, const std::string& name);
 
-    // Callbacks bao len tang Giao dien (UI)
+    // Cac callback thong bao su kien len tang Giao dien (UI)
     std::function<void(const std::string& peerKey, const ChatMessage& msg)> onNewMessageReceived;
     std::function<void(const std::string& peerKey, int count)> onUnreadCountChanged;
     std::function<void(const std::string& notice)> onNotification;
@@ -95,10 +95,10 @@ private:
     std::atomic<bool> m_shuttingDown{false};
 
     mutable std::mutex m_chatMutex;
-    std::map<std::string, std::shared_ptr<TcpConnection>> m_connections;     // Key: "IP:Port"
-    std::vector<std::shared_ptr<TcpConnection>> m_pendingConnections;       // Cho AUTH
-    std::vector<std::shared_ptr<TcpConnection>> m_retiredConnections;       // Ket noi song song cu
-    std::map<std::string, std::string> m_peerNames;                         // Key -> display name
-    std::map<std::string, std::vector<ChatMessage>> m_chatHistories;        // Key: "IP:Port"
-    std::map<std::string, int> m_unreadCounts;                              // Key: "IP:Port"
+    std::map<std::string, std::shared_ptr<TcpConnection>> m_connections;     // Khoa: "IP:Port"
+    std::vector<std::shared_ptr<TcpConnection>> m_pendingConnections;       // Dang cho goi AUTH dinh danh
+    std::vector<std::shared_ptr<TcpConnection>> m_retiredConnections;       // Ket noi song song cu chua dong han
+    std::map<std::string, std::string> m_peerNames;                         // Khoa "IP:Port" -> Ten hien thi
+    std::map<std::string, std::vector<ChatMessage>> m_chatHistories;        // Lich su theo "IP:Port"
+    std::map<std::string, int> m_unreadCounts;                              // So tin chua doc theo "IP:Port"
 };

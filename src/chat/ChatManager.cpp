@@ -4,10 +4,23 @@
 #include <filesystem>
 #include <iostream>
 
+/*
+ * ============================================================================
+ * FILE: src/chat/ChatManager.cpp
+ * NGUOI PHU TRACH: Mai Huu Tri (Bo sung hoan thien: Do Duy Truong)
+ *
+ * MO TA:
+ * Hien thuc dieu phoi phien tro chuyen 1-1 qua TCP, luu lich su tin nhan,
+ * quan ly bo dem tin chua doc (unread count) va truyen/nhan tep tin qua
+ * TcpConnection dam bao an toan da luong.
+ * ============================================================================
+ */
+
 namespace {
 
 constexpr int kConnectTimeoutMs = 3000;
 
+// Tach ten tep tin (UTF-8) tu duong dan day du de luu vao lich su chat
 std::string extractBaseNameUtf8(const std::string& filePath) {
     const std::size_t pos = filePath.find_last_of("/\\");
     return (pos == std::string::npos) ? filePath : filePath.substr(pos + 1);
@@ -48,6 +61,7 @@ std::string ChatManager::getCurrentPartnerKey() const {
     return m_currentPartnerKey;
 }
 
+// Chuyen doi tac dang tro chuyen hien tai va dat lai so tin chua doc ve 0
 void ChatManager::selectPartner(const std::string& peerKey) {
     std::function<void(const std::string&, int)> unreadCb;
     {
@@ -83,6 +97,7 @@ bool ChatManager::parsePeerKey(const std::string& peerKey, std::string& outIp, i
     return outPort > 0 && outPort <= 65535;
 }
 
+// Mo ket noi TCP khong chan (non-blocking) kem gioi han thoi gian timeoutMs roi khoi phuc che do blocking
 SOCKET ChatManager::connectWithTimeout(const std::string& ip, int port, int timeoutMs) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -145,6 +160,7 @@ SOCKET ChatManager::connectWithTimeout(const std::string& ip, int port, int time
     return sock;
 }
 
+// Gan toan bo callback su kien tu TcpConnection len ChatManager va tang giao dien
 void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, const std::string& initialPeerKey) {
     auto sharedPeerKey = std::make_shared<std::string>(initialPeerKey);
     std::weak_ptr<TcpConnection> weakConn = conn;
@@ -179,7 +195,7 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
                 }
                 m_connections[authKey] = locked;
             } else if (existingIt->second != locked) {
-                // Da co ket noi khac toi cung peerKey; giu ket noi nay trong retired de tiep tuc nhan du lieu neu co
+                // Da co ket noi khac toi cung peerKey; giu ket noi nay trong danh sach phu de tiep tuc nhan du lieu neu con
                 m_retiredConnections.push_back(locked);
             }
 
@@ -235,7 +251,7 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
             unreadCb(peerKey, unreadCount);
         }
         if (shouldNotifyUnread && noticeCb) {
-            noticeCb("Tin nhan moi tu " + msg.sender);
+            noticeCb("Tin nhắn mới từ " + msg.sender);
         }
         if (msgCb) {
             msgCb(peerKey, msg);
@@ -279,6 +295,7 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
         int unreadCount = 0;
         std::function<void(const std::string&, const ChatMessage&)> msgCb;
         std::function<void(const std::string&, int)> unreadCb;
+        std::function<void(const std::string&)> noticeCb;
         std::function<void(const std::string&, const std::string&, const std::string&)> recvCb;
 
         {
@@ -292,13 +309,14 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
             if (nameIt != m_peerNames.end() && !nameIt->second.empty()) {
                 senderName = nameIt->second;
             }
-            fileMsg = ChatMessage(senderName, "[Da nhan file] " + fileName + " (Luu tai: " + savePath + ")", false);
+            fileMsg = ChatMessage(senderName, "[Đã nhận file] " + fileName + " (Lưu tại: " + savePath + ")", false);
             m_chatHistories[peerKey].push_back(fileMsg);
 
             if (peerKey != m_currentPartnerKey) {
                 unreadCount = ++m_unreadCounts[peerKey];
                 shouldNotifyUnread = true;
                 unreadCb = onUnreadCountChanged;
+                noticeCb = onNotification;
             }
             msgCb = onNewMessageReceived;
             recvCb = onFileReceived;
@@ -306,6 +324,9 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
 
         if (shouldNotifyUnread && unreadCb) {
             unreadCb(peerKey, unreadCount);
+        }
+        if (shouldNotifyUnread && noticeCb) {
+            noticeCb("Đã nhận file từ " + fileMsg.sender + ": " + fileName);
         }
         if (recvCb) {
             recvCb(peerKey, fileName, savePath);
@@ -402,7 +423,8 @@ void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::st
         }
     }
 
-    // Giai phong shared_ptr ngoai m_chatMutex de tranh deadlock neu ~TcpConnection() join worker thread
+    // Giai phong shared_ptr ngoai m_chatMutex de tranh deadlock neu ~TcpConnection() goi join() luong worker
+    removedConns.clear();
     removedConns.clear();
 
     if (notifyDisconnect && discCb && !targetKey.empty()) {
@@ -577,7 +599,7 @@ void ChatManager::sendFile(const std::string& filePath,
 
     if (partnerKey.empty()) {
         if (onFinished) {
-            onFinished(false, "Chua chon nguoi nhan");
+            onFinished(false, "Chưa chọn người nhận");
         }
         return;
     }
@@ -587,7 +609,7 @@ void ChatManager::sendFile(const std::string& filePath,
         int port = 0;
         if (!parsePeerKey(partnerKey, ip, port) || !getOrCreateConnection(ip, port)) {
             if (onFinished) {
-                onFinished(false, "Khong the ket noi TCP toi nguoi nhan");
+                onFinished(false, "Không thể kết nối TCP tới người nhận");
             }
             return;
         }
@@ -600,7 +622,7 @@ void ChatManager::sendFile(const std::string& filePath,
 
     if (!conn) {
         if (onFinished) {
-            onFinished(false, "Mat ket noi voi nguoi nhan");
+            onFinished(false, "Mất kết nối với người nhận");
         }
         return;
     }
@@ -612,7 +634,7 @@ void ChatManager::sendFile(const std::string& filePath,
         [this, conn, partnerKey, myName, fileName, onFinished](bool success, const std::string& err) {
             if (success && !m_shuttingDown.load()) {
                 std::lock_guard<std::mutex> lock(m_chatMutex);
-                m_chatHistories[partnerKey].emplace_back(myName, "[File dinh kem] " + fileName, true);
+                m_chatHistories[partnerKey].emplace_back(myName, "[File đính kèm] " + fileName, true);
             }
             if (onFinished) {
                 onFinished(success, err);
@@ -644,17 +666,29 @@ bool ChatManager::isPeerConnected(const std::string& peerKey) const {
     return it != m_connections.end() && it->second && it->second->isConnected();
 }
 
+// Ngat ket noi TCP voi peer chi dinh (bao gom ca ket noi song song cu neu co trong m_retiredConnections)
 void ChatManager::disconnectPeer(const std::string& peerKey) {
-    std::shared_ptr<TcpConnection> conn;
+    std::vector<std::shared_ptr<TcpConnection>> toClose;
     {
         std::lock_guard<std::mutex> lock(m_chatMutex);
         auto it = m_connections.find(peerKey);
         if (it != m_connections.end()) {
-            conn = it->second;
+            if (it->second) {
+                toClose.push_back(it->second);
+            }
             m_connections.erase(it);
         }
+
+        for (auto retIt = m_retiredConnections.begin(); retIt != m_retiredConnections.end();) {
+            if (*retIt && (*retIt)->getPeerKey() == peerKey) {
+                toClose.push_back(std::move(*retIt));
+                retIt = m_retiredConnections.erase(retIt);
+            } else {
+                ++retIt;
+            }
+        }
     }
-    if (conn) {
+    for (auto& conn : toClose) {
         conn->sendBye();
         conn->close();
     }
