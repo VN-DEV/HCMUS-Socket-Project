@@ -10,12 +10,27 @@
 #include <limits>
 #include <system_error>
 
+/*
+ * ============================================================================
+ * TAP TIN: src/network/TcpConnection.cpp
+ * NGUOI PHU TRACH: Do Duy Truong (Chat 1-1 & Dong bo) & Mai Huu Tri (Truyen File)
+ *
+ * MO TA:
+ * Hien thuc ket noi TCP 1-1 theo framing chuan (AUTH, MSG, FILE, BYE):
+ * - Doc chinh xac du byte chong dinh/cat goi (Packet Sticking / Fragmentation).
+ * - Truyen va nhan tep tin nhi phan theo khoi 64 KB tren luong rieng,
+ *   luu tep tam .part va tu dong xoa neu ket noi bi ngat giua chung.
+ * - Xep hang tin nhan gui trong luc dang truyen file de khong lam hong luong byte.
+ * ============================================================================
+ */
+
 namespace {
 
 constexpr std::size_t kMaxHeaderFieldSize = 4096;
 constexpr std::uint64_t kMaxMessageSize = 16 * 1024 * 1024;
 constexpr std::size_t kFileChunkSize = 64 * 1024;
 
+// Lap recv() cho den khi nhan du chinh xac size byte tu socket TCP
 bool receiveExact(SOCKET sock, char* buffer, std::size_t size) {
     std::size_t received = 0;
     while (received < size) {
@@ -102,6 +117,7 @@ std::string pathToUtf8(const std::filesystem::path& p) {
     return utf8;
 }
 
+// Chuan hoa ten tep tin: loai bo duong dan cha (chong path traversal) va ky tu cam tren Windows
 std::string sanitizeFileName(const std::string& rawName) {
     const std::size_t pos = rawName.find_last_of("/\\");
     std::string name = (pos == std::string::npos) ? rawName : rawName.substr(pos + 1);
@@ -125,6 +141,7 @@ std::string sanitizeFileName(const std::string& rawName) {
     return name;
 }
 
+// Tao duong dan luu tep khong trung lap; neu da ton tai thi tu them hau to (1), (2)...
 std::filesystem::path buildUniqueTargetPath(const std::filesystem::path& dir,
                                             const std::string& fileName,
                                             const std::string& extraSuffix = "") {
@@ -318,6 +335,7 @@ bool TcpConnection::sendBytes(const std::string& bytes) {
     return success;
 }
 
+// Xa toan bo tin nhan dang cho trong m_pendingMsgs sau khi luong gui tep ket thuc
 void TcpConnection::drainPendingMessagesLocked(SOCKET sock) {
     while (true) {
         std::vector<std::string> pending;
@@ -351,12 +369,13 @@ void TcpConnection::closeSocket() {
     closesocket(sock);
 }
 
+// Khoi tao luong nen gui tep tin; chi cho phep mot luot gui tep tai mot thoi diem tren ket noi nay
 void TcpConnection::sendFileAsync(const std::string& filePath,
                                   std::function<void(int percent)> onProgress,
                                   std::function<void(bool success, const std::string& err)> onFinished) {
     if (!m_connected.load() || m_closing.load()) {
         if (onFinished) {
-            onFinished(false, "Ket noi TCP da dong");
+            onFinished(false, "Kết nối TCP đã đóng");
         }
         return;
     }
@@ -366,7 +385,7 @@ void TcpConnection::sendFileAsync(const std::string& filePath,
         std::lock_guard<std::mutex> qLock(m_queueMutex);
         if (m_fileSending) {
             if (onFinished) {
-                onFinished(false, "Dang gui mot tap tin khac tren ket noi nay");
+                onFinished(false, "Đang gửi một tập tin khác trên kết nối này");
             }
             return;
         }
@@ -389,11 +408,12 @@ void TcpConnection::sendFileAsync(const std::string& filePath,
             m_fileSending = false;
         }
         if (onFinished) {
-            onFinished(false, std::string("Khong the tao luong gui file: ") + error.what());
+            onFinished(false, std::string("Không thể tạo luồng gửi file: ") + error.what());
         }
     }
 }
 
+// Luong worker doc tung khoi 64 KB tu o dia, gui header FILE va du lieu nhi phan qua socket TCP
 void TcpConnection::sendFileWorker(std::string filePath,
                                    std::function<void(int percent)> onProgress,
                                    std::function<void(bool success, const std::string& err)> onFinished) {
@@ -414,7 +434,7 @@ void TcpConnection::sendFileWorker(std::string filePath,
         std::lock_guard<std::mutex> sendLock(m_sendMutex);
         drainPendingMessagesLocked(m_sock.load());
         if (onFinished) {
-            onFinished(false, "Khong tim thay tep tin hop le");
+            onFinished(false, "Không tìm thấy tệp tin hợp lệ");
         }
         return;
     }
@@ -424,7 +444,7 @@ void TcpConnection::sendFileWorker(std::string filePath,
         std::lock_guard<std::mutex> sendLock(m_sendMutex);
         drainPendingMessagesLocked(m_sock.load());
         if (onFinished) {
-            onFinished(false, "Khong doc duoc kich thuoc tep tin");
+            onFinished(false, "Không đọc được kích thước tệp tin");
         }
         return;
     }
@@ -434,7 +454,7 @@ void TcpConnection::sendFileWorker(std::string filePath,
         std::lock_guard<std::mutex> sendLock(m_sendMutex);
         drainPendingMessagesLocked(m_sock.load());
         if (onFinished) {
-            onFinished(false, "Khong mo duoc tep tin de doc");
+            onFinished(false, "Không mở được tệp tin để đọc");
         }
         return;
     }
@@ -449,9 +469,9 @@ void TcpConnection::sendFileWorker(std::string filePath,
         std::lock_guard<std::mutex> sendLock(m_sendMutex);
         const SOCKET sock = m_sock.load();
         if (!m_connected.load() || m_closing.load() || sock == INVALID_SOCKET) {
-            errorDetail = "Ket noi da bi ngat truoc khi gui file";
+            errorDetail = "Kết nối đã bị ngắt trước khi gửi file";
         } else if (!sendAll(sock, header)) {
-            errorDetail = "Loi gui header tap tin qua socket";
+            errorDetail = "Lỗi gửi header tập tin qua socket";
             m_connected.store(false);
         } else {
             if (onProgress) {
@@ -472,7 +492,7 @@ void TcpConnection::sendFileWorker(std::string filePath,
                 while (sentBytes < fileSize) {
                     if (!m_connected.load() || m_closing.load()) {
                         transferOk = false;
-                        errorDetail = "Ket noi bi ngat trong qua trinh gui file";
+                        errorDetail = "Kết nối bị ngắt trong quá trình gửi file";
                         break;
                     }
 
@@ -482,13 +502,15 @@ void TcpConnection::sendFileWorker(std::string filePath,
                     const std::streamsize bytesRead = inFile.gcount();
                     if (bytesRead <= 0) {
                         transferOk = false;
-                        errorDetail = "Loi doc du lieu tu o dia";
+                        errorDetail = "Lỗi đọc dữ liệu từ ổ đĩa";
+                        // Da gui header FILE nhung loi doc giua chung nen phai dong socket tranh lech framing
+                        m_connected.store(false);
                         break;
                     }
 
                     if (!sendAllRaw(sock, buffer.data(), static_cast<std::size_t>(bytesRead))) {
                         transferOk = false;
-                        errorDetail = "Loi gui du lieu file qua socket";
+                        errorDetail = "Lỗi gửi dữ liệu file qua socket";
                         m_connected.store(false);
                         break;
                     }
@@ -618,6 +640,7 @@ void TcpConnection::receiverLoop() {
                 break;
             }
 
+            // Ghi vao tep tam .part truoc; chi doi sang ten dich khi nhan du 100% dung luong
             const std::filesystem::path partPath = buildUniqueTargetPath(downloadDir, safeFileName, ".part");
             std::ofstream outFile(partPath, std::ios::binary | std::ios::trunc);
             if (!outFile.is_open()) {
@@ -679,7 +702,7 @@ void TcpConnection::receiverLoop() {
                 std::filesystem::remove(partPath, ec);
                 const auto failCb = onFileRecvFailed;
                 if (failCb) {
-                    failCb(safeFileName, errorMessage.empty() ? "Qua trinh nhan file bi gian doan" : errorMessage);
+                    failCb(safeFileName, errorMessage.empty() ? "Quá trình nhận file bị gián đoạn" : errorMessage);
                 }
                 break;
             }

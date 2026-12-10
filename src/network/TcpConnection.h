@@ -15,10 +15,10 @@
  * NGUOI PHU TRACH: Do Duy Truong (Chat 1-1 & Dong bo) & Mai Huu Tri (Truyen File)
  *
  * MO TA:
- * Class quan ly mot ket noi TCP truc tiep 1-1 voi mot ban chat:
- * - Gui/nhan tin nhan chat thoi gian thuc.
- * - Gui/nhan file nhi phan theo khoi 64KB tren luong rieng (khong nghen chat).
- * - Boc tach goi tin theo dung chuan framing (AUTH, MSG, FILE, BYE).
+ * Lop quan ly mot ket noi TCP truc tiep 1-1 voi mot ban chat:
+ * - Gui/nhan tin nhan van ban thoi gian thuc.
+ * - Gui/nhan tep tin nhi phan theo khoi 64 KB tren luong rieng (khong nghen giao dien).
+ * - Dong goi va boc tach goi tin theo dung chuan framing (AUTH, MSG, FILE, BYE).
  * ============================================================================
  */
 
@@ -45,7 +45,7 @@ public:
     // Gui goi bao ngat ket noi chu dong BYE|
     bool sendBye();
 
-    // Gui file khong lam nghen giao dien (chay tren luong rieng, chunk 64KB)
+    // Gui tep tin bat dong bo tren luong rieng theo tung khoi 64 KB, khong lam do giao dien
     void sendFileAsync(const std::string& filePath,
                        std::function<void(int percent)> onProgress,
                        std::function<void(bool success, const std::string& err)> onFinished);
@@ -59,7 +59,7 @@ public:
     std::string getPeerName() const;
     std::string getPeerKey() const;
 
-    // Callbacks thong bao su kien len ChatManager / UI
+    // Cac callback thong bao su kien len ChatManager / UI
     std::function<void(const std::string& name, int port)> onAuthenticated;
     std::function<void(const std::string& text)> onMessageReceived;
     std::function<void(const std::string& fileName, int percent)> onFileRecvProgress;
