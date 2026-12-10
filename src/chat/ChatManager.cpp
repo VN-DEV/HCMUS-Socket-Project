@@ -425,7 +425,6 @@ void ChatManager::removeConnectionInstance(TcpConnection* connPtr, const std::st
 
     // Giai phong shared_ptr ngoai m_chatMutex de tranh deadlock neu ~TcpConnection() goi join() luong worker
     removedConns.clear();
-    removedConns.clear();
 
     if (notifyDisconnect && discCb && !targetKey.empty()) {
         discCb(targetKey);

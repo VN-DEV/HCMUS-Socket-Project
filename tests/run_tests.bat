@@ -32,7 +32,7 @@ if not exist "%VCVARS%" (
 )
 
 call "%VCVARS%" >nul
-cl /nologo /std:c++17 /W4 /EHsc /DNOMINMAX /I "%~dp0..\src" ^
+cl /nologo /std:c++17 /utf-8 /W4 /EHsc /DNOMINMAX /I "%~dp0..\src" ^
    "%~dp0test_network_and_chat.cpp" ^
    "%~dp0..\src\protocol\Protocol.cpp" ^
    "%~dp0..\src\network\TcpServer.cpp" ^
