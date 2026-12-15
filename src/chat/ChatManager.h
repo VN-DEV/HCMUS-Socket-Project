@@ -40,7 +40,7 @@ public:
     std::string getCurrentPartnerKey() const;
 
     // Lay ket noi TCP san co toi peer hoac chu dong mo ket noi moi neu chua co
-    TcpConnection* getOrCreateConnection(const std::string& ip, int port);
+    std::shared_ptr<TcpConnection> getOrCreateConnection(const std::string& ip, int port);
 
     // Tiep nhan ket noi TCP den tu TcpServer::onNewConnection
     void handleIncomingConnection(SOCKET clientSock, const std::string& clientIp);
@@ -98,6 +98,7 @@ private:
     std::map<std::string, std::shared_ptr<TcpConnection>> m_connections;     // Khoa: "IP:Port"
     std::vector<std::shared_ptr<TcpConnection>> m_pendingConnections;       // Dang cho goi AUTH dinh danh
     std::vector<std::shared_ptr<TcpConnection>> m_retiredConnections;       // Ket noi song song cu chua dong han
+    std::vector<std::weak_ptr<TcpConnection>> m_trackedConnections;         // Theo doi moi ket noi de dong sach khi tat
     std::map<std::string, std::string> m_peerNames;                         // Khoa "IP:Port" -> Ten hien thi
     std::map<std::string, std::vector<ChatMessage>> m_chatHistories;        // Lich su theo "IP:Port"
     std::map<std::string, int> m_unreadCounts;                              // So tin chua doc theo "IP:Port"

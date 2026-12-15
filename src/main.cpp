@@ -26,27 +26,30 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // 2. Khoi dong ung dung do hoa Qt
-    QApplication app(argc, argv);
-    app.setApplicationName("HCMUS LAN Chat");
+    int result = 0;
+    {
+        // 2. Khoi dong ung dung do hoa Qt (dat trong scope rieng de ~MainWindow dong socket truoc WSACleanup)
+        QApplication app(argc, argv);
+        app.setApplicationName("HCMUS LAN Chat");
 
-    SetupDialog setupDlg;
-    if (setupDlg.exec() != QDialog::Accepted) {
-        WSACleanup();
-        return 0;
+        SetupDialog setupDlg;
+        if (setupDlg.exec() != QDialog::Accepted) {
+            WSACleanup();
+            return 0;
+        }
+
+        QString myName = setupDlg.getUserName();
+        int myTcpPort = setupDlg.getTcpPort();
+
+        // 3. Hien thi cua so giao dien chinh
+        MainWindow window;
+        window.setMyProfile(myName, "127.0.0.1", myTcpPort);
+        window.show();
+
+        result = app.exec();
     }
 
-    QString myName = setupDlg.getUserName();
-    int myTcpPort = setupDlg.getTcpPort();
-
-    // 3. Hien thi cua so giao dien chinh
-    MainWindow window;
-    window.setMyProfile(myName, "127.0.0.1", myTcpPort);
-    window.show();
-
-    int result = app.exec();
-
-    // 4. Giai phong tai nguyen mang Winsock khi thoat
+    // 4. Giai phong tai nguyen mang Winsock sau khi toan bo socket va luong mang da dung han
     WSACleanup();
 
     return result;

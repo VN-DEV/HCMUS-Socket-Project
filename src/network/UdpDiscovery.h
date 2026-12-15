@@ -53,6 +53,9 @@ public:
     // Lấy địa chỉ IPv4 LAN chính của máy hiện tại (ví dụ: 192.168.1.9)
     static std::string getLocalLanIp();
 
+    // Lấy địa chỉ IPv4 LAN đã được cache (không tạo socket trên luồng giao diện)
+    std::string getCachedLocalLanIp() const;
+
 private:
     struct InterfaceEndpoint {
         std::string localIp;
@@ -60,16 +63,17 @@ private:
     };
 
     // Các hàm vòng lặp chạy trên luồng riêng (Worker Threads)
-    void broadcastLoop(); // Luồng gửi broadcast mỗi 2s
+    void broadcastLoop(); // Luồng gửi broadcast mỗi 3s
     void listenLoop();    // Luồng lắng nghe gói UDP
     void timeoutLoop();   // Luồng kiểm tra timeout 10s
 
     // Tiện ích mạng phát hiện IP và địa chỉ Broadcast mạng LAN
     static std::vector<InterfaceEndpoint> getActiveInterfaces();
     static void disableUdpConnReset(SOCKET sock);
-    void joinMulticastGroups(SOCKET recvSock);
-    bool isLocalAddress(const std::string& ip);
-    void sendPresencePacket();
+    void refreshLocalInterfaces();
+    void joinMulticastGroups(SOCKET recvSock, const std::vector<InterfaceEndpoint>& ifs);
+    bool isLocalAddress(const std::string& ip) const;
+    void sendPresencePacket(const std::vector<InterfaceEndpoint>& ifs);
 
     // Thông tin của bản thân (được bảo vệ bởi m_infoMutex)
     std::string m_myName;
@@ -86,10 +90,16 @@ private:
     std::vector<std::string> m_joinedMulticastIfs;
     std::mutex m_mcastMutex;
 
+    // Cache danh sach card mang va IP LAN chinh (cap nhat dinh ky trong broadcastLoop)
+    std::vector<InterfaceEndpoint> m_cachedInterfaces;
+    std::string m_cachedLocalLanIp = "127.0.0.1";
+    mutable std::mutex m_ifCacheMutex;
+
     // Sockets và cờ trạng thái
     std::atomic<SOCKET> m_sendSocket{INVALID_SOCKET};
     std::atomic<SOCKET> m_recvSocket{INVALID_SOCKET};
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_sendNow{false};
     std::mutex m_sendMutex;
     std::mutex m_cvMutex;
     std::condition_variable m_cv;

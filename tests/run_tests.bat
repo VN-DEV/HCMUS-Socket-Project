@@ -16,6 +16,7 @@ echo [INFO] Compiling tests with g++ MSYS2 UCRT64...
 g++ -std=c++17 -Wall -Wextra -DNOMINMAX -I "%~dp0..\src" ^
     "%~dp0test_network_and_chat.cpp" ^
     "%~dp0..\src\protocol\Protocol.cpp" ^
+    "%~dp0..\src\network\UdpDiscovery.cpp" ^
     "%~dp0..\src\network\TcpServer.cpp" ^
     "%~dp0..\src\network\TcpConnection.cpp" ^
     "%~dp0..\src\chat\ChatManager.cpp" ^
@@ -35,6 +36,7 @@ call "%VCVARS%" >nul
 cl /nologo /std:c++17 /utf-8 /W4 /EHsc /DNOMINMAX /I "%~dp0..\src" ^
    "%~dp0test_network_and_chat.cpp" ^
    "%~dp0..\src\protocol\Protocol.cpp" ^
+   "%~dp0..\src\network\UdpDiscovery.cpp" ^
    "%~dp0..\src\network\TcpServer.cpp" ^
    "%~dp0..\src\network\TcpConnection.cpp" ^
    "%~dp0..\src\chat\ChatManager.cpp" ^

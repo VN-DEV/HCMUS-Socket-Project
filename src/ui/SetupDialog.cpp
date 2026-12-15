@@ -42,9 +42,9 @@ void SetupDialog::setupUi() {
     m_nameInput = new QLineEdit(this);
     m_nameInput->setObjectName("nameInput");
     
-    // Tự động lấy tên User Windows (ví dụ LEGION) làm mặc định
+    // Tự động lấy tên User Windows làm mặc định
     QString defaultUser = qgetenv("USERNAME");
-    if (defaultUser.isEmpty()) defaultUser = "LEGION";
+    if (defaultUser.isEmpty()) defaultUser = "User";
     m_nameInput->setText(defaultUser);
     rootLayout->addWidget(m_nameInput);
 
@@ -103,6 +103,9 @@ void SetupDialog::setupUi() {
     // Kết nối sự kiện nút bấm
     connect(m_cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     connect(m_joinBtn, &QPushButton::clicked, this, &SetupDialog::onJoinClicked);
+
+    // Đồng bộ trạng thái cổng ban đầu với nút Vào phòng Chat
+    onPortChanged(m_portSpinBox->value());
 }
 
 void SetupDialog::applyStyleSheet() {
@@ -231,8 +234,8 @@ void SetupDialog::onJoinClicked() {
         QMessageBox::warning(this, "Thông báo", "Vui lòng nhập tên hiển thị của bạn!");
         return;
     }
-    if (name.contains('|')) {
-        QMessageBox::warning(this, "Thông báo", "Tên hiển thị không được chứa ký tự '|'!");
+    if (name.contains('|') || name.contains('\r') || name.contains('\n')) {
+        QMessageBox::warning(this, "Thông báo", "Tên hiển thị không được chứa ký tự '|' hoặc ký tự xuống dòng!");
         return;
     }
 

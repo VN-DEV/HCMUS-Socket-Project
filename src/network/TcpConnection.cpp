@@ -1,9 +1,11 @@
 #include "TcpConnection.h"
 #include "protocol/Protocol.h"
+#include <mstcpip.h>
 #include <iostream>
 #include <fstream>
 #include <vector>
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -30,13 +32,47 @@ constexpr std::size_t kMaxHeaderFieldSize = 4096;
 constexpr std::uint64_t kMaxMessageSize = 16 * 1024 * 1024;
 constexpr std::size_t kFileChunkSize = 64 * 1024;
 
+// Cho phep recv() kiem tra co dong/ngat ket noi dinh ky 100ms de tranh dong handle khi thread dang chan
+int receiveChunkInterruptible(SOCKET sock,
+                              char* buffer,
+                              int maxLen,
+                              const std::atomic<bool>& connected,
+                              const std::atomic<bool>& closing) {
+    while (connected.load() && !closing.load()) {
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(sock, &readSet);
+
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000;
+
+        const int ready = select(0, &readSet, nullptr, nullptr, &tv);
+        if (!connected.load() || closing.load()) {
+            return -1;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        if (ready == SOCKET_ERROR) {
+            return -1;
+        }
+        return recv(sock, buffer, maxLen, 0);
+    }
+    return -1;
+}
+
 // Lap recv() cho den khi nhan du chinh xac size byte tu socket TCP
-bool receiveExact(SOCKET sock, char* buffer, std::size_t size) {
+bool receiveExact(SOCKET sock,
+                  char* buffer,
+                  std::size_t size,
+                  const std::atomic<bool>& connected,
+                  const std::atomic<bool>& closing) {
     std::size_t received = 0;
     while (received < size) {
         const int amount = static_cast<int>(std::min<std::size_t>(
             size - received, static_cast<std::size_t>((std::numeric_limits<int>::max)())));
-        const int result = recv(sock, buffer + received, amount, 0);
+        const int result = receiveChunkInterruptible(sock, buffer + received, amount, connected, closing);
         if (result <= 0) {
             return false;
         }
@@ -45,11 +81,15 @@ bool receiveExact(SOCKET sock, char* buffer, std::size_t size) {
     return true;
 }
 
-bool receiveField(SOCKET sock, std::string& field, std::size_t maxSize) {
+bool receiveField(SOCKET sock,
+                  std::string& field,
+                  std::size_t maxSize,
+                  const std::atomic<bool>& connected,
+                  const std::atomic<bool>& closing) {
     field.clear();
     while (true) {
         char byte = '\0';
-        if (!receiveExact(sock, &byte, 1)) {
+        if (!receiveExact(sock, &byte, 1, connected, closing)) {
             return false;
         }
         if (byte == '|') {
@@ -60,6 +100,40 @@ bool receiveField(SOCKET sock, std::string& field, std::size_t maxSize) {
         }
         field.push_back(byte);
     }
+}
+
+void enableTcpKeepAlive(SOCKET sock) {
+    if (sock == INVALID_SOCKET) {
+        return;
+    }
+    BOOL keepAlive = TRUE;
+    setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE,
+               reinterpret_cast<const char*>(&keepAlive), sizeof(keepAlive));
+
+    tcp_keepalive ka{};
+    ka.onoff = 1;
+    ka.keepalivetime = 5000;     // 5 giay khong hoat dong thi bat dau do
+    ka.keepaliveinterval = 1000; // Moi 1 giay gui 1 goi keep-alive probe
+    DWORD bytesReturned = 0;
+    WSAIoctl(sock, SIO_KEEPALIVE_VALS, &ka, sizeof(ka),
+             nullptr, 0, &bytesReturned, nullptr, nullptr);
+}
+
+bool isWindowsReservedDeviceName(const std::string& fileName) {
+    const std::size_t dotPos = fileName.find('.');
+    std::string stem = (dotPos == std::string::npos) ? fileName : fileName.substr(0, dotPos);
+    for (char& ch : stem) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") {
+        return true;
+    }
+    if (stem.size() == 4 &&
+        (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0) &&
+        stem[3] >= '1' && stem[3] <= '9') {
+        return true;
+    }
+    return false;
 }
 
 bool parseUnsigned(const std::string& text, std::uint64_t& value) {
@@ -138,6 +212,9 @@ std::string sanitizeFileName(const std::string& rawName) {
     if (name.empty() || name == "." || name == "..") {
         return "received_file";
     }
+    if (isWindowsReservedDeviceName(name)) {
+        name = "_" + name;
+    }
     return name;
 }
 
@@ -163,6 +240,9 @@ std::filesystem::path buildUniqueTargetPath(const std::filesystem::path& dir,
 
 TcpConnection::TcpConnection(SOCKET sock, const std::string& peerIp, int peerPort)
     : m_sock(sock), m_peerIp(peerIp), m_peerPort(peerPort) {
+    if (sock != INVALID_SOCKET) {
+        enableTcpKeepAlive(sock);
+    }
     m_connected.store(sock != INVALID_SOCKET);
 }
 
@@ -186,14 +266,14 @@ void TcpConnection::start() {
         std::cerr << "TcpConnection::start could not create receiver thread: "
                   << error.what() << '\n';
         m_connected.store(false);
-        closeSocket();
+        shutdownSocket();
     }
 }
 
 void TcpConnection::close() {
     m_closing.store(true);
     m_connected.store(false);
-    closeSocket();
+    shutdownSocket();
 
     {
         std::lock_guard<std::mutex> lock(m_recvThreadMutex);
@@ -215,6 +295,11 @@ void TcpConnection::close() {
                 m_fileThread.join();
             }
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> sendLock(m_sendMutex);
+        closeSocket();
     }
 }
 
@@ -261,7 +346,7 @@ bool TcpConnection::sendMsg(const std::string& text) {
         std::cerr << "TcpConnection::sendMsg failed: " << WSAGetLastError() << '\n';
         m_connected.store(false);
         sendLock.unlock();
-        closeSocket();
+        shutdownSocket();
         return false;
     }
     return true;
@@ -330,7 +415,7 @@ bool TcpConnection::sendBytes(const std::string& bytes) {
     }
     if (!success) {
         m_connected.store(false);
-        closeSocket();
+        shutdownSocket();
     }
     return success;
 }
@@ -357,6 +442,15 @@ void TcpConnection::drainPendingMessagesLocked(SOCKET sock) {
             }
         }
     }
+}
+
+void TcpConnection::shutdownSocket() {
+    std::lock_guard<std::mutex> closeLock(m_closeMutex);
+    const SOCKET sock = m_sock.load();
+    if (sock == INVALID_SOCKET) {
+        return;
+    }
+    shutdown(sock, SD_BOTH);
 }
 
 void TcpConnection::closeSocket() {
@@ -418,13 +512,20 @@ void TcpConnection::sendFileWorker(std::string filePath,
                                    std::function<void(int percent)> onProgress,
                                    std::function<void(bool success, const std::string& err)> onFinished) {
     auto finishWithError = [&](const std::string& err) {
+        std::size_t droppedMsgs = 0;
         {
             std::lock_guard<std::mutex> qLock(m_queueMutex);
             m_fileSending = false;
+            droppedMsgs = m_pendingMsgs.size();
             m_pendingMsgs.clear();
         }
+        std::string fullErr = err;
+        if (droppedMsgs > 0) {
+            fullErr += " (lưu ý: " + std::to_string(droppedMsgs) +
+                       " tin nhắn gửi trong lúc truyền file chưa thể chuyển đi do mất kết nối)";
+        }
         if (onFinished) {
-            onFinished(false, err);
+            onFinished(false, fullErr);
         }
     };
 
@@ -533,7 +634,7 @@ void TcpConnection::sendFileWorker(std::string filePath,
     }
 
     if (!transferOk) {
-        closeSocket();
+        shutdownSocket();
         finishWithError(errorDetail);
         return;
     }
@@ -553,7 +654,7 @@ void TcpConnection::receiverLoop() {
         }
 
         std::string command;
-        if (!receiveField(sock, command, 16)) {
+        if (!receiveField(sock, command, 16, m_connected, m_closing)) {
             break;
         }
 
@@ -561,8 +662,8 @@ void TcpConnection::receiverLoop() {
             std::string peerName;
             std::string portText;
             std::uint64_t peerPort = 0;
-            if (!receiveField(sock, peerName, kMaxHeaderFieldSize) ||
-                !receiveField(sock, portText, 5) ||
+            if (!receiveField(sock, peerName, kMaxHeaderFieldSize, m_connected, m_closing) ||
+                !receiveField(sock, portText, 5, m_connected, m_closing) ||
                 peerName.empty() || !parseUnsigned(portText, peerPort) ||
                 peerPort == 0 || peerPort > 65535) {
                 errorMessage = "TcpConnection received an invalid AUTH frame";
@@ -590,7 +691,7 @@ void TcpConnection::receiverLoop() {
         if (command == "MSG") {
             std::string lengthText;
             std::uint64_t messageSize = 0;
-            if (!receiveField(sock, lengthText, 20) ||
+            if (!receiveField(sock, lengthText, 20, m_connected, m_closing) ||
                 !parseUnsigned(lengthText, messageSize) ||
                 messageSize > kMaxMessageSize) {
                 errorMessage = "TcpConnection received an invalid MSG length";
@@ -599,7 +700,7 @@ void TcpConnection::receiverLoop() {
 
             std::string message(static_cast<std::size_t>(messageSize), '\0');
             if (messageSize > 0 &&
-                !receiveExact(sock, message.data(), static_cast<std::size_t>(messageSize))) {
+                !receiveExact(sock, message.data(), static_cast<std::size_t>(messageSize), m_connected, m_closing)) {
                 break;
             }
 
@@ -614,8 +715,8 @@ void TcpConnection::receiverLoop() {
             std::string rawFileName;
             std::string sizeText;
             std::uint64_t fileSize = 0;
-            if (!receiveField(sock, rawFileName, kMaxHeaderFieldSize) ||
-                !receiveField(sock, sizeText, 32) ||
+            if (!receiveField(sock, rawFileName, kMaxHeaderFieldSize, m_connected, m_closing) ||
+                !receiveField(sock, sizeText, 32, m_connected, m_closing) ||
                 rawFileName.empty() || !parseUnsigned(sizeText, fileSize)) {
                 errorMessage = "TcpConnection received an invalid FILE header";
                 break;
@@ -669,7 +770,8 @@ void TcpConnection::receiverLoop() {
                     }
                     const int toRead = static_cast<int>(
                         std::min<std::uint64_t>(kFileChunkSize, fileSize - receivedBytes));
-                    const int bytesRead = recv(sock, buffer.data(), toRead, 0);
+                    const int bytesRead = receiveChunkInterruptible(
+                        sock, buffer.data(), toRead, m_connected, m_closing);
                     if (bytesRead <= 0) {
                         recvOk = false;
                         break;
@@ -696,7 +798,19 @@ void TcpConnection::receiverLoop() {
             }
 
             outFile.flush();
+            if (!outFile.good()) {
+                recvOk = false;
+                if (errorMessage.empty()) {
+                    errorMessage = "TcpConnection failed flushing received file to disk";
+                }
+            }
             outFile.close();
+            if (outFile.fail()) {
+                recvOk = false;
+                if (errorMessage.empty()) {
+                    errorMessage = "TcpConnection failed closing received file";
+                }
+            }
 
             if (!recvOk || receivedBytes != fileSize) {
                 std::filesystem::remove(partPath, ec);
@@ -740,7 +854,7 @@ void TcpConnection::receiverLoop() {
 
     const bool wasClosing = m_closing.load();
     const bool shouldNotify = m_connected.exchange(false) && !wasClosing;
-    closeSocket();
+    shutdownSocket();
     if (shouldNotify) {
         const auto callback = onDisconnected;
         if (callback) {

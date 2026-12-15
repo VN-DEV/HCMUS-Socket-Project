@@ -74,6 +74,7 @@ private:
                         std::function<void(bool success, const std::string& err)> onFinished);
     bool sendBytes(const std::string& bytes);
     void drainPendingMessagesLocked(SOCKET sock);
+    void shutdownSocket();
     void closeSocket();
 
     std::atomic<SOCKET> m_sock{INVALID_SOCKET};

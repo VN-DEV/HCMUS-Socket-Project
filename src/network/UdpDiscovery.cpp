@@ -122,11 +122,23 @@ std::string UdpDiscovery::getLocalLanIp() {
     return "127.0.0.1";
 }
 
-void UdpDiscovery::joinMulticastGroups(SOCKET recvSock) {
+std::string UdpDiscovery::getCachedLocalLanIp() const {
+    std::lock_guard<std::mutex> lock(m_ifCacheMutex);
+    return m_cachedLocalLanIp;
+}
+
+void UdpDiscovery::refreshLocalInterfaces() {
+    auto ifs = getActiveInterfaces();
+    const std::string lanIp = getLocalLanIp();
+    std::lock_guard<std::mutex> lock(m_ifCacheMutex);
+    m_cachedInterfaces = std::move(ifs);
+    m_cachedLocalLanIp = lanIp;
+}
+
+void UdpDiscovery::joinMulticastGroups(SOCKET recvSock, const std::vector<InterfaceEndpoint>& ifs) {
     if (recvSock == INVALID_SOCKET) {
         return;
     }
-    auto ifs = getActiveInterfaces();
     std::lock_guard<std::mutex> lock(m_mcastMutex);
     for (const auto& ep : ifs) {
         if (std::find(m_joinedMulticastIfs.begin(), m_joinedMulticastIfs.end(), ep.localIp) != m_joinedMulticastIfs.end()) {
@@ -154,7 +166,11 @@ void UdpDiscovery::addUnicastTarget(const std::string& ip) {
         }
     }
     if (m_running.load()) {
-        sendPresencePacket();
+        {
+            std::lock_guard<std::mutex> cvLock(m_cvMutex);
+            m_sendNow.store(true);
+        }
+        m_cv.notify_all();
     }
 }
 
@@ -163,9 +179,13 @@ void UdpDiscovery::setStatus(const std::string& newStatus) {
         std::lock_guard<std::mutex> lock(m_infoMutex);
         m_myStatus = newStatus;
     }
-    // Phat thong bao broadcast tuc thoi khi nguoi dung thay doi trang thai Online/Away
+    // Danh thuc luong broadcast de phat ngay lap tuc ma khong chan luong giao dien
     if (m_running.load()) {
-        sendPresencePacket();
+        {
+            std::lock_guard<std::mutex> cvLock(m_cvMutex);
+            m_sendNow.store(true);
+        }
+        m_cv.notify_all();
     }
 }
 
@@ -194,6 +214,12 @@ bool UdpDiscovery::start(const std::string& myName, int myTcpPort, const std::st
         std::lock_guard<std::mutex> lock(m_mcastMutex);
         m_joinedMulticastIfs.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(m_peersMutex);
+        m_peers.clear();
+    }
+
+    refreshLocalInterfaces();
 
     SOCKET sendSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     SOCKET recvSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -221,10 +247,16 @@ bool UdpDiscovery::start(const std::string& myName, int myTcpPort, const std::st
         return false;
     }
 
-    joinMulticastGroups(recvSock);
+    std::vector<InterfaceEndpoint> initialIfs;
+    {
+        std::lock_guard<std::mutex> lock(m_ifCacheMutex);
+        initialIfs = m_cachedInterfaces;
+    }
+    joinMulticastGroups(recvSock, initialIfs);
 
     m_sendSocket.store(sendSock);
     m_recvSocket.store(recvSock);
+    m_sendNow.store(false);
     m_running.store(true);
 
     m_broadcastThread = std::thread(&UdpDiscovery::broadcastLoop, this);
@@ -235,8 +267,17 @@ bool UdpDiscovery::start(const std::string& myName, int myTcpPort, const std::st
 }
 
 void UdpDiscovery::stop() {
-    m_running.store(false);
+    {
+        std::lock_guard<std::mutex> cvLock(m_cvMutex);
+        m_running.store(false);
+        m_sendNow.store(false);
+    }
     m_cv.notify_all();
+
+    // Cho tat ca luong worker thoat han truoc khi closesocket() de tranh STATUS_INVALID_HANDLE
+    if (m_broadcastThread.joinable()) m_broadcastThread.join();
+    if (m_listenThread.joinable()) m_listenThread.join();
+    if (m_timeoutThread.joinable()) m_timeoutThread.join();
 
     {
         std::lock_guard<std::mutex> sendLock(m_sendMutex);
@@ -252,13 +293,13 @@ void UdpDiscovery::stop() {
         }
     }
 
-    if (m_broadcastThread.joinable()) m_broadcastThread.join();
-    if (m_listenThread.joinable()) m_listenThread.join();
-    if (m_timeoutThread.joinable()) m_timeoutThread.join();
-
     {
         std::lock_guard<std::mutex> lock(m_mcastMutex);
         m_joinedMulticastIfs.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_unicastMutex);
+        m_unicastTargets.clear();
     }
     {
         std::lock_guard<std::mutex> lock(m_peersMutex);
@@ -266,11 +307,11 @@ void UdpDiscovery::stop() {
     }
 }
 
-bool UdpDiscovery::isLocalAddress(const std::string& ip) {
+bool UdpDiscovery::isLocalAddress(const std::string& ip) const {
     if (ip == "127.0.0.1" || ip == "localhost") return true;
 
-    auto ifs = getActiveInterfaces();
-    for (const auto& ep : ifs) {
+    std::lock_guard<std::mutex> lock(m_ifCacheMutex);
+    for (const auto& ep : m_cachedInterfaces) {
         if (ep.localIp == ip) {
             return true;
         }
@@ -278,7 +319,7 @@ bool UdpDiscovery::isLocalAddress(const std::string& ip) {
     return false;
 }
 
-void UdpDiscovery::sendPresencePacket() {
+void UdpDiscovery::sendPresencePacket(const std::vector<InterfaceEndpoint>& ifs) {
     std::string myName, myStatus;
     int myTcpPort = 0;
     int udpPort = 9999;
@@ -291,7 +332,6 @@ void UdpDiscovery::sendPresencePacket() {
     }
 
     const std::string packet = Protocol::buildUdpHello(myName, myTcpPort, myStatus);
-    const auto ifs = getActiveInterfaces();
 
     std::vector<std::string> unicastCopy;
     {
@@ -359,26 +399,20 @@ void UdpDiscovery::sendPresencePacket() {
             }
             closesocket(ifSock);
         }
-    } else {
-        // Che do offline (khong co card mang LAN/Wi-Fi): gui qua loopback de test nhieu cua so
-        SOCKET sendSock = m_sendSocket.load();
-        if (sendSock != INVALID_SOCKET) {
-            const char* loopbackTargets[] = {"127.255.255.255", "127.0.0.1"};
-            for (const char* target : loopbackTargets) {
-                sockaddr_in addr{};
-                addr.sin_family = AF_INET;
-                addr.sin_port = htons(static_cast<u_short>(udpPort));
-                if (inet_pton(AF_INET, target, &addr.sin_addr) == 1) {
-                    sendto(sendSock, packet.c_str(), static_cast<int>(packet.length()), 0,
-                           reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-                }
-            }
-        }
     }
 
-    // Gui kem unicast HELLO toi cac IP ban be da nhap tay (neu Wi-Fi chan broadcast)
+    // Luon gui kem loopback broadcast (127.255.255.255) de test nhieu cua so tren cung 1 may on dinh
     SOCKET sendSock = m_sendSocket.load();
-    if (sendSock != INVALID_SOCKET && !unicastCopy.empty()) {
+    if (sendSock != INVALID_SOCKET) {
+        sockaddr_in loopBcast{};
+        loopBcast.sin_family = AF_INET;
+        loopBcast.sin_port = htons(static_cast<u_short>(udpPort));
+        if (inet_pton(AF_INET, "127.255.255.255", &loopBcast.sin_addr) == 1) {
+            sendto(sendSock, packet.c_str(), static_cast<int>(packet.length()), 0,
+                   reinterpret_cast<sockaddr*>(&loopBcast), sizeof(loopBcast));
+        }
+
+        // Gui kem unicast HELLO toi cac IP ban be da nhap tay (neu Wi-Fi chan broadcast)
         for (const auto& ip : unicastCopy) {
             sockaddr_in uAddr{};
             uAddr.sin_family = AF_INET;
@@ -393,10 +427,20 @@ void UdpDiscovery::sendPresencePacket() {
 
 void UdpDiscovery::broadcastLoop() {
     while (m_running.load()) {
-        joinMulticastGroups(m_recvSocket.load());
-        sendPresencePacket();
+        refreshLocalInterfaces();
+        std::vector<InterfaceEndpoint> ifsCopy;
+        {
+            std::lock_guard<std::mutex> lock(m_ifCacheMutex);
+            ifsCopy = m_cachedInterfaces;
+        }
+        joinMulticastGroups(m_recvSocket.load(), ifsCopy);
+        sendPresencePacket(ifsCopy);
+
         std::unique_lock<std::mutex> cvLock(m_cvMutex);
-        m_cv.wait_for(cvLock, std::chrono::seconds(2), [this]() { return !m_running.load(); });
+        m_cv.wait_for(cvLock, std::chrono::seconds(3), [this]() {
+            return !m_running.load() || m_sendNow.load();
+        });
+        m_sendNow.store(false);
     }
 }
 
@@ -406,6 +450,30 @@ void UdpDiscovery::listenLoop() {
         if (recvSock == INVALID_SOCKET) {
             break;
         }
+
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(recvSock, &readSet);
+
+        timeval tv{};
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000;
+
+        const int ready = select(0, &readSet, nullptr, nullptr, &tv);
+        if (!m_running.load()) {
+            break;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        if (ready == SOCKET_ERROR) {
+            const int err = WSAGetLastError();
+            if (err == WSAEINTR || err == WSAENOTSOCK || err == WSAEINVAL) {
+                break;
+            }
+            continue;
+        }
+
         char buffer[1024];
         sockaddr_in senderAddr{};
         int senderLen = sizeof(senderAddr);
@@ -428,10 +496,12 @@ void UdpDiscovery::listenLoop() {
         }
         buffer[bytesRecv] = '\0';
 
-        char senderIp[INET_ADDRSTRLEN]{};
-        if (!inet_ntop(AF_INET, &(senderAddr.sin_addr), senderIp, sizeof(senderIp))) {
+        char senderIpBuf[INET_ADDRSTRLEN]{};
+        if (!inet_ntop(AF_INET, &(senderAddr.sin_addr), senderIpBuf, sizeof(senderIpBuf))) {
             continue;
         }
+        std::string senderIp(senderIpBuf);
+
         std::string peerName, peerStatus;
         int peerTcpPort = 0;
         if (!Protocol::parseUdpHello(buffer, peerName, peerTcpPort, peerStatus)) {
@@ -444,9 +514,16 @@ void UdpDiscovery::listenLoop() {
             myTcpPort = m_myTcpPort;
         }
 
-        // Chi bo qua neu goi tin den tu chinh may nay VA trung cong TCP cua minh
-        if (isLocalAddress(senderIp) && peerTcpPort == myTcpPort) {
+        const bool fromLocalMachine = isLocalAddress(senderIp);
+        // Bo qua neu goi tin den tu chinh may nay VA trung cong TCP cua minh
+        if (fromLocalMachine && peerTcpPort == myTcpPort) {
             continue;
+        }
+
+        // Neu goi tin den tu mot cua so khac tren cung may (nhieu card ao WSL/VM/VPN),
+        // chuan hoa ve 1 IP LAN chinh de khong bi trung lap peer trong danh sach
+        if (fromLocalMachine) {
+            senderIp = getCachedLocalLanIp();
         }
 
         {
@@ -475,7 +552,7 @@ void UdpDiscovery::timeoutLoop() {
         std::lock_guard<std::mutex> lock(m_peersMutex);
         for (auto it = m_peers.begin(); it != m_peers.end(); ) {
             auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - it->second.lastSeen).count();
-            if (elapsed > 10) {
+            if (elapsed >= 10) {
                 it = m_peers.erase(it);
             } else {
                 ++it;

@@ -65,7 +65,7 @@ If you compiled from source:
 
 Upon launch:
 - The application initializes the Windows Sockets layer (`WSAStartup`).
-- Binds and listens on an available TCP port (default starts at 5000).
+- Binds and listens on an available TCP port (Setup dialog suggests an available port starting from 5001; `TcpServer` defaults to 5000+ if invoked directly).
 - Starts broadcasting UDP presence packets on port 9999 to automatically discover local peers.
 - Displays the main Qt6 graphical user interface.
 
@@ -102,6 +102,12 @@ The application dynamically selects distinct listening TCP ports (5000, 5001, 50
 udp.port == 9999 || tcp.port >= 5000
 ```
 3. Verification checkpoints:
-   - UDP Packets: Periodic `HELLO|<name>|<port>|<status>` packets broadcast every 3 seconds to `255.255.255.255:9999`.
+   - UDP Packets: Periodic `HELLO|<name>|<port>|<status>` packets broadcast every 3 seconds to `255.255.255.255:9999` (plus directed subnet broadcast and local multicast `239.255.42.99:9999`).
    - TCP Handshake: Standard three-way handshake (SYN, SYN-ACK, ACK) upon initiating a chat session.
    - TCP Data Stream: `AUTH|...` authentication packets, length-prefixed `MSG|<len>|<text>` chat messages, and `FILE|<name>|<size>|` headers followed by 64 KB raw binary chunks.
+
+### 4.4. Automated Unit & Integration Tests
+Run the C++ test suite (covers Protocol, TcpServer port fallback & lifecycle, Framing sticking/fragmentation, Chunked File Transfer + concurrent chat, Interrupted transfer cleanup & path sanitization, ChatManager end-to-end, Unicode/duplicate files, and UDP Discovery):
+```powershell
+.\tests\run_tests.bat
+```

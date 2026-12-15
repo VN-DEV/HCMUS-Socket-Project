@@ -15,8 +15,13 @@
 #include <QProgressBar>
 #include <QTimer>
 #include <map>
+#include <set>
 #include <vector>
 #include <string>
+#include <memory>
+#include <atomic>
+#include <cstdint>
+#include <functional>
 
 /*
  * ============================================================================
@@ -74,6 +79,16 @@ private:
     void showNotification(const QString& text, bool isAlert = false);
     void updatePeerUnreadBadge(const QString& peerKey, int unreadCount);
     void scrollToBottom();
+    void startFileTransferUi(const QString& filePath, const QString& fileName, qint64 fileSize, const QString& targetKey);
+    void finishOneFileTransferUi(int hideDelayMs);
+    void launchConnectTask(std::function<void()> fn);
+    void reapFinishedConnectTasks();
+    void joinAllConnectTasks();
+
+    struct ConnectTask {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> done;
+    };
 
     // Cac thanh phan cot trai (Sidebar)
     QLabel* m_myProfileLabel = nullptr;
@@ -115,5 +130,11 @@ private:
     TcpServer m_tcpServer;
     ChatManager m_chatManager;
     QTimer* m_refreshTimer = nullptr;
-    std::vector<std::thread> m_connectThreads;
+    QTimer* m_hideProgressTimer = nullptr;
+    std::vector<ConnectTask> m_connectTasks;
+    std::set<QString> m_manualPeers;
+    std::set<QString> m_receivingPeers;
+    int m_activeFileTransfers = 0;
+    std::size_t m_renderedMsgCount = 0;
+    std::atomic<std::uint64_t> m_sessionId{0};
 };

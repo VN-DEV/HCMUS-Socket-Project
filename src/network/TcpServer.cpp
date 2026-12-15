@@ -13,15 +13,15 @@
  * 
  * 1. Hàm start(preferredPort):
  *    - Tạo socket TCP: m_serverSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP).
- *    - Bật cờ SO_REUSEADDR bằng setsockopt().
+ *    - Bật cờ SO_EXCLUSIVEADDRUSE bằng setsockopt() trên Windows.
  *    - Vòng lặp thử bind từ preferredPort đến preferredPort + 50 (hỗ trợ test nhiều instance).
  *    - Gọi listen(m_serverSock, SOMAXCONN).
  *    - Đặt m_running = true và bật luồng: m_acceptThread = std::thread(&TcpServer::acceptLoop, this).
  * 
  * 2. Hàm stop():
  *    - Đặt m_running = false.
+ *    - Chờ luồng kết thúc (join) nếu joinable trước khi đóng socket để tránh race với select()/accept().
  *    - closesocket(m_serverSock).
- *    - Chờ luồng kết thúc (join) nếu joinable.
  * 
  * 3. Hàm acceptLoop():
  *    - Vòng lặp while(m_running):
@@ -143,17 +143,17 @@ void TcpServer::stop() {
     std::lock_guard<std::mutex> lock(m_lifecycleMutex);
     m_running.store(false);
 
-    const SOCKET serverSock = m_serverSock.exchange(INVALID_SOCKET);
-    if (serverSock != INVALID_SOCKET) {
-        closesocket(serverSock);
-    }
-
     if (m_acceptThread.joinable()) {
         if (m_acceptThread.get_id() == std::this_thread::get_id()) {
             m_acceptThread.detach();
         } else {
             m_acceptThread.join();
         }
+    }
+
+    const SOCKET serverSock = m_serverSock.exchange(INVALID_SOCKET);
+    if (serverSock != INVALID_SOCKET) {
+        closesocket(serverSock);
     }
     m_listeningPort.store(0);
 }
@@ -171,9 +171,12 @@ void TcpServer::acceptLoop() {
 
         timeval timeout{};
         timeout.tv_sec = 0;
-        timeout.tv_usec = 250000;
+        timeout.tv_usec = 100000;
 
         const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+        if (!m_running.load()) {
+            break;
+        }
         if (ready == 0) {
             continue;
         }

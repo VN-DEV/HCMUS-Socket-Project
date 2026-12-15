@@ -1,4 +1,5 @@
 #include "protocol/Protocol.h"
+#include "network/UdpDiscovery.h"
 #include "network/TcpServer.h"
 #include "network/TcpConnection.h"
 #include "chat/ChatManager.h"
@@ -518,9 +519,167 @@ void testEmptyDuplicateAndUnicodeFileTransfer(const std::filesystem::path& tempR
     std::cout << "[PASS] testEmptyDuplicateAndUnicodeFileTransfer\n";
 }
 
+void testUdpDiscoveryLoopbackAndStatus() {
+    // Part A: Test UdpDiscovery listener (self-filter, multi-NIC local dedup, status update)
+    const int listenTestPort = 19999;
+    UdpDiscovery listener;
+    CHECK(listener.start("AliceUDP", 15701, "online", listenTestPort), "listener UdpDiscovery::start failed");
+
+    const std::string localLanIp = listener.getCachedLocalLanIp();
+    SOCKET rawSender = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(rawSender != INVALID_SOCKET, "raw UDP sender socket failed");
+
+    auto sendUdpTo = [&](const std::string& dstIp, const std::string& payload) {
+        sockaddr_in dst{};
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(static_cast<u_short>(listenTestPort));
+        inet_pton(AF_INET, dstIp.c_str(), &dst.sin_addr);
+        sendto(rawSender, payload.data(), static_cast<int>(payload.size()), 0,
+               reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+    };
+
+    // Send self packet (same local machine + same port 15701) -> must be ignored
+    sendUdpTo("127.0.0.1", Protocol::buildUdpHello("AliceUDP", 15701, "online"));
+    if (localLanIp != "127.0.0.1") {
+        sendUdpTo(localLanIp, Protocol::buildUdpHello("AliceUDP", 15701, "online"));
+    }
+
+    // Send Bob's HELLO via BOTH 127.0.0.1 and localLanIp -> must deduplicate into 1 peer
+    sendUdpTo("127.0.0.1", Protocol::buildUdpHello("BobUDP", 15702, "online"));
+    if (localLanIp != "127.0.0.1") {
+        sendUdpTo(localLanIp, Protocol::buildUdpHello("BobUDP", 15702, "online"));
+    }
+
+    CHECK(waitFor([&]() {
+        return listener.getOnlinePeers().size() == 1;
+    }, 3000), "listener did not receive BobUDP packet");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    {
+        auto peers = listener.getOnlinePeers();
+        CHECK(peers.size() == 1, "listener created duplicate multi-NIC entries or did not filter self");
+        CHECK(peers[0].name == "BobUDP" && peers[0].tcpPort == 15702 && peers[0].status == "online",
+              "listener peer info mismatch");
+        CHECK(peers[0].ip == localLanIp, "local peer IP was not normalized to cached LAN IP");
+    }
+
+    // Update Bob's status to away
+    sendUdpTo("127.0.0.1", Protocol::buildUdpHello("BobUDP", 15702, "away"));
+    CHECK(waitFor([&]() {
+        auto peers = listener.getOnlinePeers();
+        return peers.size() == 1 && peers[0].status == "away";
+    }, 3000), "listener did not update peer status to away");
+
+    closesocket(rawSender);
+    listener.stop();
+    CHECK(listener.getOnlinePeers().empty(), "UdpDiscovery::stop did not clear peers");
+
+    // Part B: Test UdpDiscovery broadcaster & immediate wakeup on setStatus()
+    const int bcastTestPort = 19998;
+    SOCKET observer = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(observer != INVALID_SOCKET, "observer UDP socket failed");
+    BOOL reuse = TRUE;
+    setsockopt(observer, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    DWORD rcvTimeoutMs = 200;
+    setsockopt(observer, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeoutMs), sizeof(rcvTimeoutMs));
+
+    // Bind explicitly to 127.0.0.1 so unicast packets to 127.0.0.1 route specifically to observer
+    sockaddr_in obsAddr{};
+    obsAddr.sin_family = AF_INET;
+    obsAddr.sin_port = htons(static_cast<u_short>(bcastTestPort));
+    inet_pton(AF_INET, "127.0.0.1", &obsAddr.sin_addr);
+    CHECK(bind(observer, reinterpret_cast<sockaddr*>(&obsAddr), sizeof(obsAddr)) == 0,
+          "observer bind 127.0.0.1 failed");
+
+    UdpDiscovery broadcaster;
+    CHECK(broadcaster.start("SenderUDP", 15703, "online", bcastTestPort), "broadcaster start failed");
+    broadcaster.addUnicastTarget("127.0.0.1");
+
+    auto waitForStatusPacket = [&](const std::string& expectedStatus, int timeoutMs) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            char buf[512]{};
+            sockaddr_in from{};
+            int fromLen = sizeof(from);
+            int n = recvfrom(observer, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+            if (n > 0) {
+                std::string pName, pStatus;
+                int pPort = 0;
+                if (Protocol::parseUdpHello(std::string(buf, static_cast<std::size_t>(n)), pName, pPort, pStatus) &&
+                    pName == "SenderUDP" && pPort == 15703 && pStatus == expectedStatus) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    CHECK(waitForStatusPacket("online", 3000), "broadcaster did not send initial online HELLO");
+    broadcaster.setStatus("away");
+    CHECK(waitForStatusPacket("away", 1500), "broadcaster setStatus('away') did not wake broadcastLoop promptly");
+
+    broadcaster.stop();
+    closesocket(observer);
+    std::cout << "[PASS] testUdpDiscoveryLoopbackAndStatus\n";
+}
+
+void testAuthBeforeMessageAndRapidLifecycle() {
+    // 1. Stress-test rapid TcpServer start/stop cycles (regression for STATUS_INVALID_HANDLE race)
+    for (int i = 0; i < 15; ++i) {
+        TcpServer srv;
+        CHECK(srv.start(15800), "rapid TcpServer::start failed");
+        srv.stop();
+        CHECK(srv.getPort() == 0, "rapid TcpServer::stop did not reset port");
+    }
+
+    // 2. Verify AUTH always precedes MSG when connecting and sending immediately
+    TcpServer recvServer;
+    ChatManager sender;
+    ChatManager receiver;
+    recvServer.onNewConnection = [&](SOCKET sock, const std::string& ip) {
+        receiver.handleIncomingConnection(sock, ip);
+    };
+    CHECK(recvServer.start(15850), "recvServer start failed");
+
+    sender.setMyInfo("QuickSender", 15899);
+    receiver.setMyInfo("QuickReceiver", recvServer.getPort());
+    const std::string recvKey = "127.0.0.1:" + std::to_string(recvServer.getPort());
+    const std::string senderKey = "127.0.0.1:15899";
+
+    std::atomic<bool> gotMsg{false};
+    std::string receivedFromKey;
+    std::mutex mtx;
+    receiver.onNewMessageReceived = [&](const std::string& key, const ChatMessage&) {
+        std::lock_guard<std::mutex> lock(mtx);
+        receivedFromKey = key;
+        gotMsg.store(true);
+    };
+
+    sender.selectPartner(recvKey);
+    auto conn = sender.getOrCreateConnection("127.0.0.1", recvServer.getPort());
+    CHECK(conn != nullptr && conn->isConnected(), "getOrCreateConnection returned null/disconnected");
+    CHECK(sender.sendMessage("FirstMessageAfterAuth"), "immediate sendMessage failed");
+
+    CHECK(waitFor([&]() { return gotMsg.load(); }, 5000), "receiver did not get immediate message");
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        CHECK(receivedFromKey == senderKey, "MSG arrived before AUTH (attributed to wrong peerKey like IP:0)");
+    }
+    CHECK(receiver.getUnreadCount(senderKey) == 1, "unread count mismatch for authenticated sender");
+    CHECK(receiver.getHistory("127.0.0.1:0").empty(), "ghost history created under IP:0");
+
+    sender.closeAllConnections();
+    receiver.closeAllConnections();
+    recvServer.stop();
+    std::cout << "[PASS] testAuthBeforeMessageAndRapidLifecycle\n";
+}
+
 } // namespace
 
 int main() {
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+
     WSADATA wsaData{};
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
         std::cerr << "WSAStartup failed\n";
@@ -538,6 +697,8 @@ int main() {
     testInterruptedFileDeletesTempAndSanitizesPath(tempRoot);
     testChatManagerEndToEnd(tempRoot);
     testEmptyDuplicateAndUnicodeFileTransfer(tempRoot);
+    testUdpDiscoveryLoopbackAndStatus();
+    testAuthBeforeMessageAndRapidLifecycle();
 
     std::filesystem::remove_all(tempRoot, ec);
     WSACleanup();
@@ -546,6 +707,6 @@ int main() {
         std::cerr << "\nTotal failures: " << g_failures << "\n";
         return 1;
     }
-    std::cout << "\nALL TESTS PASSED (7/7 suites).\n";
+    std::cout << "\nALL TESTS PASSED (9/9 suites).\n";
     return 0;
 }

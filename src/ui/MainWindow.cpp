@@ -35,6 +35,16 @@ QString formatTimePoint(const std::chrono::system_clock::time_point& tp) {
     return QDateTime::fromMSecsSinceEpoch(ms).toString("hh:mm");
 }
 
+QString formatFileSize(qint64 bytes) {
+    if (bytes < 1024) {
+        return QString("%1 B").arg(bytes);
+    }
+    if (bytes < 1024 * 1024) {
+        return QString::number(static_cast<double>(bytes) / 1024.0, 'f', 1) + " KB";
+    }
+    return QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0), 'f', 2) + " MB";
+}
+
 class CircleBadgeLabel : public QLabel {
 public:
     explicit CircleBadgeLabel(const QString& text, QWidget* parent = nullptr)
@@ -89,24 +99,81 @@ MainWindow::MainWindow(QWidget* parent)
     m_refreshTimer = new QTimer(this);
     connect(m_refreshTimer, &QTimer::timeout, this, &MainWindow::onRefreshPeerList);
     m_refreshTimer->start(1000);
+
+    m_hideProgressTimer = new QTimer(this);
+    m_hideProgressTimer->setSingleShot(true);
+    connect(m_hideProgressTimer, &QTimer::timeout, this, [this]() {
+        if (m_activeFileTransfers <= 0) {
+            hideFileProgress();
+        }
+    });
 }
 
 MainWindow::~MainWindow() {
+    m_sessionId.fetch_add(1);
     if (m_refreshTimer) {
         m_refreshTimer->stop();
     }
     if (m_notifyTimer) {
         m_notifyTimer->stop();
     }
+    if (m_hideProgressTimer) {
+        m_hideProgressTimer->stop();
+    }
     m_UdpDiscovery.stop();
     m_tcpServer.stop();
     m_chatManager.closeAllConnections();
-    for (auto& t : m_connectThreads) {
-        if (t.joinable()) {
-            t.join();
+    joinAllConnectTasks();
+}
+
+void MainWindow::launchConnectTask(std::function<void()> fn) {
+    reapFinishedConnectTasks();
+    auto doneFlag = std::make_shared<std::atomic<bool>>(false);
+    std::thread worker([task = std::move(fn), doneFlag]() {
+        try {
+            task();
+        } catch (...) {
+        }
+        doneFlag->store(true);
+    });
+    m_connectTasks.push_back({std::move(worker), std::move(doneFlag)});
+}
+
+void MainWindow::reapFinishedConnectTasks() {
+    for (auto it = m_connectTasks.begin(); it != m_connectTasks.end();) {
+        if (it->done && it->done->load()) {
+            if (it->thread.joinable()) {
+                it->thread.join();
+            }
+            it = m_connectTasks.erase(it);
+        } else {
+            ++it;
         }
     }
-    m_connectThreads.clear();
+}
+
+void MainWindow::joinAllConnectTasks() {
+    for (auto& task : m_connectTasks) {
+        if (task.thread.joinable()) {
+            task.thread.join();
+        }
+    }
+    m_connectTasks.clear();
+}
+
+void MainWindow::finishOneFileTransferUi(int hideDelayMs) {
+    if (m_activeFileTransfers > 0) {
+        --m_activeFileTransfers;
+    }
+    if (m_activeFileTransfers <= 0) {
+        m_activeFileTransfers = 0;
+        if (hideDelayMs <= 0) {
+            if (m_hideProgressTimer) m_hideProgressTimer->stop();
+            hideFileProgress();
+        } else if (m_hideProgressTimer) {
+            m_hideProgressTimer->start(hideDelayMs);
+        }
+    }
 }
 
 void MainWindow::setupBackendCallbacks() {
@@ -116,75 +183,121 @@ void MainWindow::setupBackendCallbacks() {
 
     QPointer<MainWindow> self(this);
 
-    m_chatManager.onPeerAuthenticated = [self](const std::string& peerKey, const std::string& name, int port) {
-        QMetaObject::invokeMethod(self, [self, peerKey, name, port]() {
-            if (!self) return;
+    m_chatManager.onPeerAuthenticated = [this, self](const std::string& peerKey, const std::string& name, int port) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, peerKey, name, port]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
             const QString qKey = QString::fromStdString(peerKey);
             const QString qName = QString::fromUtf8(name.c_str());
             const int colonIdx = qKey.lastIndexOf(':');
             const QString qIp = (colonIdx > 0) ? qKey.left(colonIdx) : qKey;
-            const int unread = self->m_chatManager.getUnreadCount(peerKey);
-            self->m_UdpDiscovery.addUnicastTarget(qIp.toStdString());
-            self->addOrUpdatePeer(qName, qIp, port, "online", unread);
+            const int unread = w->m_chatManager.getUnreadCount(peerKey);
+
+            // Giu nguyen trang thai hien tai (vi du "away") neu peer da ton tai trong danh sach UDP
+            QString existingStatus = "online";
+            bool alreadyListed = false;
+            for (int i = 0; i < w->m_peerListWidget->count(); ++i) {
+                QListWidgetItem* item = w->m_peerListWidget->item(i);
+                if (item->data(Qt::UserRole).toString() == qKey) {
+                    existingStatus = item->data(Qt::UserRole + 2).toString();
+                    alreadyListed = true;
+                    break;
+                }
+            }
+            if (!alreadyListed) {
+                w->m_manualPeers.insert(qKey);
+            }
+
+            w->m_UdpDiscovery.addUnicastTarget(qIp.toStdString());
+            w->addOrUpdatePeer(qName, qIp, port, existingStatus, unread);
         }, Qt::QueuedConnection);
     };
 
-    m_chatManager.onNewMessageReceived = [self](const std::string& peerKey, const ChatMessage& msg) {
-        QMetaObject::invokeMethod(self, [self, peerKey, msg]() {
-            if (!self) return;
+    m_chatManager.onNewMessageReceived = [this, self](const std::string& peerKey, const ChatMessage& msg) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, peerKey, msg]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
             const QString qKey = QString::fromStdString(peerKey);
-            if (qKey == self->m_currentPeerKey) {
-                self->renderMessageBubble(
+            if (qKey == w->m_currentPeerKey) {
+                w->renderMessageBubble(
                     QString::fromUtf8(msg.sender.c_str()),
                     QString::fromUtf8(msg.text.c_str()),
                     formatTimePoint(msg.timestamp),
                     msg.isMine
                 );
-                self->scrollToBottom();
+                w->scrollToBottom();
             }
         }, Qt::QueuedConnection);
     };
 
-    m_chatManager.onUnreadCountChanged = [self](const std::string& peerKey, int count) {
-        QMetaObject::invokeMethod(self, [self, peerKey, count]() {
-            if (!self) return;
-            self->updatePeerUnreadBadge(QString::fromStdString(peerKey), count);
+    m_chatManager.onUnreadCountChanged = [this, self](const std::string& peerKey, int count) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, peerKey, count]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            w->updatePeerUnreadBadge(QString::fromStdString(peerKey), count);
         }, Qt::QueuedConnection);
     };
 
-    m_chatManager.onNotification = [self](const std::string& notice) {
-        QMetaObject::invokeMethod(self, [self, notice]() {
-            if (!self) return;
-            self->showNotification(QString::fromUtf8(notice.c_str()), false);
+    m_chatManager.onNotification = [this, self](const std::string& notice) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, notice]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            w->showNotification(QString::fromUtf8(notice.c_str()), false);
         }, Qt::QueuedConnection);
     };
 
-    m_chatManager.onFileReceiveProgress = [self](const std::string& peerKey, const std::string& fileName, int percent) {
-        QMetaObject::invokeMethod(self, [self, peerKey, fileName, percent]() {
-            if (!self) return;
-            Q_UNUSED(peerKey);
+    m_chatManager.onFileReceiveProgress = [this, self](const std::string& peerKey, const std::string& fileName, int percent) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, peerKey, fileName, percent]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            const QString qKey = QString::fromStdString(peerKey);
+            if (w->m_receivingPeers.insert(qKey).second) {
+                ++w->m_activeFileTransfers;
+            }
+            if (w->m_hideProgressTimer) {
+                w->m_hideProgressTimer->stop();
+            }
             const QString qName = QString::fromUtf8(fileName.c_str());
-            self->setFileProgress(percent, QString("Đang nhận %1 (%2%)...").arg(qName).arg(percent));
+            w->setFileProgress(percent, QString("Đang nhận %1 (%2%)...").arg(qName).arg(percent));
         }, Qt::QueuedConnection);
     };
 
-    m_chatManager.onFileReceived = [self](const std::string& peerKey, const std::string& fileName, const std::string& savePath) {
-        QMetaObject::invokeMethod(self, [self, peerKey, fileName, savePath]() {
-            if (!self) return;
-            Q_UNUSED(peerKey);
+    m_chatManager.onFileReceived = [this, self](const std::string& peerKey, const std::string& fileName, const std::string& savePath) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, peerKey, fileName, savePath]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
             Q_UNUSED(savePath);
+            const QString qKey = QString::fromStdString(peerKey);
+            const bool tracked = (w->m_receivingPeers.erase(qKey) > 0);
             const QString qName = QString::fromUtf8(fileName.c_str());
-            self->setFileProgress(100, QString("Đã nhận %1 vào thư mục downloads/!").arg(qName));
-            QTimer::singleShot(2500, self, &MainWindow::hideFileProgress);
+            w->setFileProgress(100, QString("Đã nhận %1 vào thư mục downloads/!").arg(qName));
+            if (tracked) {
+                w->finishOneFileTransferUi(2500);
+            } else if (w->m_activeFileTransfers <= 0 && w->m_hideProgressTimer) {
+                w->m_hideProgressTimer->start(2500);
+            }
         }, Qt::QueuedConnection);
     };
 
-    m_chatManager.onFileReceiveFailed = [self](const std::string& peerKey, const std::string& fileName, const std::string& err) {
-        QMetaObject::invokeMethod(self, [self, peerKey, fileName, err]() {
-            if (!self) return;
-            self->hideFileProgress();
-            if (QString::fromStdString(peerKey) == self->m_currentPeerKey) {
-                self->appendSystemNotice(
+    m_chatManager.onFileReceiveFailed = [this, self](const std::string& peerKey, const std::string& fileName, const std::string& err) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, peerKey, fileName, err]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            const QString qKey = QString::fromStdString(peerKey);
+            if (w->m_receivingPeers.erase(qKey) > 0) {
+                w->finishOneFileTransferUi(0);
+            } else if (w->m_activeFileTransfers <= 0) {
+                w->hideFileProgress();
+            }
+            if (qKey == w->m_currentPeerKey) {
+                w->appendSystemNotice(
                     QString("Nhận file %1 thất bại: %2")
                         .arg(QString::fromUtf8(fileName.c_str()))
                         .arg(QString::fromUtf8(err.c_str())),
@@ -194,22 +307,26 @@ void MainWindow::setupBackendCallbacks() {
         }, Qt::QueuedConnection);
     };
 
-    m_chatManager.onPeerDisconnected = [self](const std::string& peerKey) {
-        QMetaObject::invokeMethod(self, [self, peerKey]() {
-            if (!self) return;
-            if (QString::fromStdString(peerKey) == self->m_currentPeerKey) {
-                if (self->m_connectedBadge) {
-                    self->m_connectedBadge->setText("Đã ngắt TCP");
+    m_chatManager.onPeerDisconnected = [this, self](const std::string& peerKey) {
+        const std::uint64_t epoch = m_sessionId.load();
+        QMetaObject::invokeMethod(self, [self, epoch, peerKey]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            if (QString::fromStdString(peerKey) == w->m_currentPeerKey) {
+                if (w->m_connectedBadge) {
+                    w->m_connectedBadge->setText("Đã ngắt TCP");
                 }
-                self->appendSystemNotice("Kết nối TCP đã đóng (sẽ tự kết nối lại khi gửi tin mới).", false);
+                w->appendSystemNotice("Kết nối TCP đã đóng (sẽ tự kết nối lại khi gửi tin mới).", false);
             }
         }, Qt::QueuedConnection);
     };
 }
 
 void MainWindow::onRefreshPeerList() {
+    reapFinishedConnectTasks();
+
     if (m_myEndpointLabel && m_myTcpPort > 0) {
-        const QString localIp = QString::fromStdString(UdpDiscovery::getLocalLanIp());
+        const QString localIp = QString::fromStdString(m_UdpDiscovery.getCachedLocalLanIp());
         m_myEndpointLabel->setText(localIp + ":" + QString::number(m_myTcpPort));
     }
 
@@ -219,6 +336,8 @@ void MainWindow::onRefreshPeerList() {
     for (const auto& p : peers) {
         const QString key = QString::fromStdString(p.ip) + ":" + QString::number(p.tcpPort);
         activeKeys.insert(key);
+        // Peer nay da hoat dong qua UDP nen tuan thu timeout 10s cua UDP
+        m_manualPeers.erase(key);
         const QString qName = QString::fromUtf8(p.name.c_str());
         const QString qIp = QString::fromStdString(p.ip);
         const QString qStatus = QString::fromStdString(p.status);
@@ -229,8 +348,11 @@ void MainWindow::onRefreshPeerList() {
 
     for (int i = m_peerListWidget->count() - 1; i >= 0; --i) {
         const QString itemKey = m_peerListWidget->item(i)->data(Qt::UserRole).toString();
-        if (activeKeys.find(itemKey) == activeKeys.end() &&
-            !m_chatManager.isPeerConnected(itemKey.toUtf8().toStdString())) {
+        const bool isManualConnected =
+            (m_manualPeers.count(itemKey) > 0) &&
+            m_chatManager.isPeerConnected(itemKey.toUtf8().toStdString());
+        if (activeKeys.find(itemKey) == activeKeys.end() && !isManualConnected) {
+            m_manualPeers.erase(itemKey);
             removePeer(itemKey);
         }
     }
@@ -264,9 +386,11 @@ void MainWindow::setupUi() {
     QHBoxLayout* userRow1 = new QHBoxLayout();
     m_myProfileLabel = new QLabel(m_myName, userCard);
     m_myProfileLabel->setObjectName("myProfileName");
+    m_myProfileLabel->setTextFormat(Qt::PlainText);
 
     m_myEndpointLabel = new QLabel("Port: " + QString::number(m_myTcpPort), userCard);
     m_myEndpointLabel->setObjectName("myProfilePort");
+    m_myEndpointLabel->setTextFormat(Qt::PlainText);
 
     userRow1->addWidget(m_myProfileLabel);
     userRow1->addStretch(1);
@@ -330,9 +454,11 @@ void MainWindow::setupUi() {
     titleLayout->setSpacing(6);
     m_partnerHeaderLabel = new QLabel("Chưa chọn người nhận", chatHeader);
     m_partnerHeaderLabel->setObjectName("chatPartnerTitle");
+    m_partnerHeaderLabel->setTextFormat(Qt::PlainText);
 
     m_partnerStatusLabel = new QLabel("Nhấp vào bạn bè bên trái để bắt đầu nhắn tin hoặc gửi file", chatHeader);
     m_partnerStatusLabel->setObjectName("chatPartnerSubtitle");
+    m_partnerStatusLabel->setTextFormat(Qt::PlainText);
 
     titleLayout->addWidget(m_partnerHeaderLabel);
     titleLayout->addWidget(m_partnerStatusLabel);
@@ -372,6 +498,7 @@ void MainWindow::setupUi() {
 
     m_notifyBanner = new QLabel("", rightPanel);
     m_notifyBanner->setObjectName("notifyBanner");
+    m_notifyBanner->setTextFormat(Qt::PlainText);
     m_notifyBanner->setAlignment(Qt::AlignCenter);
     m_notifyBanner->setFixedHeight(30);
     m_notifyBanner->setVisible(false);
@@ -403,6 +530,7 @@ void MainWindow::setupUi() {
     QVBoxLayout* progressLayout = new QVBoxLayout(m_fileProgressContainer);
     progressLayout->setContentsMargins(14, 8, 14, 8);
     m_fileProgressLabel = new QLabel("Đang gửi file...", m_fileProgressContainer);
+    m_fileProgressLabel->setTextFormat(Qt::PlainText);
     m_fileProgressBar = new QProgressBar(m_fileProgressContainer);
     m_fileProgressBar->setRange(0, 100);
     m_fileProgressBar->setFixedHeight(12);
@@ -729,6 +857,7 @@ void MainWindow::renderMessageBubble(const QString& sender, const QString& text,
     rowLayout->setSpacing(8);
 
     QLabel* bubble = new QLabel(text, rowWidget);
+    bubble->setTextFormat(Qt::PlainText);
     bubble->setWordWrap(true);
     bubble->setMaximumWidth(480);
     bubble->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -746,11 +875,13 @@ void MainWindow::renderMessageBubble(const QString& sender, const QString& text,
     }
 
     m_messagesLayout->insertWidget(m_messagesLayout->count() - 1, rowWidget);
+    ++m_renderedMsgCount;
 }
 
 void MainWindow::appendSystemNotice(const QString& text, bool isError) {
     QLabel* notice = new QLabel(text, m_scrollContent);
     notice->setObjectName("systemMessageLabel");
+    notice->setTextFormat(Qt::PlainText);
     notice->setAlignment(Qt::AlignCenter);
     if (isError) {
         notice->setStyleSheet("color: #E02424; font-weight: 600; font-size: 12px; padding: 6px 0;");
@@ -789,30 +920,38 @@ void MainWindow::scrollToBottom() {
 
 void MainWindow::setMyProfile(const QString& name, const QString& ip, int port) {
     Q_UNUSED(ip);
+    m_sessionId.fetch_add(1);
     m_myName = name;
 
     m_UdpDiscovery.stop();
     m_chatManager.closeAllConnections();
     m_tcpServer.stop();
+    joinAllConnectTasks();
+    m_manualPeers.clear();
+    m_receivingPeers.clear();
+    m_activeFileTransfers = 0;
 
     if (!m_tcpServer.start(port)) {
+        m_myTcpPort = 0;
+        if (m_myProfileLabel) m_myProfileLabel->setText(name);
+        if (m_myEndpointLabel) m_myEndpointLabel->setText("Lỗi mở cổng TCP");
         QMessageBox::critical(this, "Lỗi TCP Server",
-            QString("Không thể mở cổng TCP từ %1. Vui lòng thử cổng khác!").arg(port));
-        m_myTcpPort = port;
-    } else {
-        m_myTcpPort = m_tcpServer.getPort();
+            QString("Không thể mở cổng TCP từ %1. Vui lòng bấm Ngắt kết nối và chọn cổng khác!").arg(port));
+        return;
     }
 
-    const QString localIp = QString::fromStdString(UdpDiscovery::getLocalLanIp());
-    setWindowTitle(QString("HCMUS P2P LAN Chat & File Sharing - %1 (%2:%3)").arg(name).arg(localIp).arg(m_myTcpPort));
-    if (m_myProfileLabel) m_myProfileLabel->setText(name);
-    if (m_myEndpointLabel) m_myEndpointLabel->setText(localIp + ":" + QString::number(m_myTcpPort));
+    m_myTcpPort = m_tcpServer.getPort();
 
     const std::string utf8Name = m_myName.toUtf8().toStdString();
     m_chatManager.setMyInfo(utf8Name, m_myTcpPort);
 
     const std::string statusStr = (m_statusCombo && m_statusCombo->currentIndex() == 1) ? "away" : "online";
     m_UdpDiscovery.start(utf8Name, m_myTcpPort, statusStr);
+
+    const QString localIp = QString::fromStdString(m_UdpDiscovery.getCachedLocalLanIp());
+    setWindowTitle(QString("HCMUS P2P LAN Chat & File Sharing - %1 (%2:%3)").arg(name).arg(localIp).arg(m_myTcpPort));
+    if (m_myProfileLabel) m_myProfileLabel->setText(name);
+    if (m_myEndpointLabel) m_myEndpointLabel->setText(localIp + ":" + QString::number(m_myTcpPort));
 }
 
 void MainWindow::onStatusChanged(int index) {
@@ -850,23 +989,40 @@ void MainWindow::onConnectIpClicked() {
     }
 
     m_UdpDiscovery.addUnicastTarget(ip.toStdString());
+    showNotification(QString("Đang kết nối TCP tới %1:%2...").arg(ip).arg(port), false);
 
-    TcpConnection* conn = m_chatManager.getOrCreateConnection(ip.toStdString(), port);
-    if (!conn) {
-        QMessageBox::warning(
-            this,
-            "Không thể kết nối",
-            QString("Không thể kết nối TCP tới %1:%2.\n\n"
-                    "Nếu 2 máy đang dùng Wi-Fi trường học (chặn kết nối giữa các máy), hãy thử dùng Điểm phát sóng di động (Hotspot) điện thoại và kiểm tra Windows Firewall.")
-                .arg(ip)
-                .arg(port)
-        );
-        return;
-    }
+    const std::uint64_t epoch = m_sessionId.load();
+    const std::string ipStd = ip.toStdString();
+    QPointer<MainWindow> self(this);
 
-    const QString peerName = QString::fromUtf8(conn->getPeerName().c_str());
-    const QString displayName = (peerName.isEmpty() || peerName == "Unknown") ? ip : peerName;
-    addOrUpdatePeer(displayName, ip, port, "online", 0);
+    launchConnectTask([this, self, epoch, ip, ipStd, port]() {
+        auto conn = m_chatManager.getOrCreateConnection(ipStd, port);
+        const std::string resolvedName = conn ? conn->getPeerName() : "";
+        const bool connected = (conn != nullptr);
+
+        QMetaObject::invokeMethod(self, [self, epoch, ip, port, resolvedName, connected]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            if (!connected) {
+                QMessageBox::warning(
+                    w,
+                    "Không thể kết nối",
+                    QString("Không thể kết nối TCP tới %1:%2.\n\n"
+                            "Nếu 2 máy đang dùng Wi-Fi trường học (chặn kết nối giữa các máy), hãy thử dùng Điểm phát sóng di động (Hotspot) điện thoại và kiểm tra Windows Firewall.")
+                        .arg(ip)
+                        .arg(port)
+                );
+                return;
+            }
+
+            const QString key = ip + ":" + QString::number(port);
+            w->m_manualPeers.insert(key);
+            const QString peerName = QString::fromUtf8(resolvedName.c_str());
+            const QString displayName = (peerName.isEmpty() || peerName == "Unknown") ? ip : peerName;
+            const int unread = w->m_chatManager.getUnreadCount(key.toUtf8().toStdString());
+            w->addOrUpdatePeer(displayName, ip, port, "online", unread);
+        }, Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int port, const QString& status, int unreadCount) {
@@ -929,10 +1085,12 @@ void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int por
 
     QLabel* nameLabel = new QLabel(name, itemWidget);
     nameLabel->setObjectName("peerNameLabel");
+    nameLabel->setTextFormat(Qt::PlainText);
     nameLabel->setFixedHeight(18);
 
     QLabel* endpointLabel = new QLabel(endpointWithStatus, itemWidget);
     endpointLabel->setObjectName("peerEndpointLabel");
+    endpointLabel->setTextFormat(Qt::PlainText);
     endpointLabel->setFixedHeight(16);
 
     textLayout->addWidget(nameLabel);
@@ -995,6 +1153,7 @@ void MainWindow::removePeer(const QString& peerKey) {
     if (peerKey == m_currentPeerKey) {
         m_currentPeerKey.clear();
         m_currentPeerName.clear();
+        m_renderedMsgCount = 0;
         m_chatManager.selectPartner("");
 
         m_partnerHeaderLabel->setText("Chưa chọn người nhận");
@@ -1038,18 +1197,112 @@ void MainWindow::onSendMessageClicked() {
     const QString text = m_messageInput->text().trimmed();
     if (text.isEmpty()) return;
 
-    if (!m_chatManager.sendMessage(text.toUtf8().toStdString())) {
-        if (m_connectedBadge) m_connectedBadge->setText("Lỗi kết nối");
-        appendSystemNotice("Không thể gửi tin nhắn tới " + m_currentPeerName + " (lỗi kết nối TCP).", true);
+    const QString targetKey = m_currentPeerKey;
+    const QString targetName = m_currentPeerName;
+    const std::string targetKeyUtf8 = targetKey.toUtf8().toStdString();
+
+    if (m_chatManager.isPeerConnected(targetKeyUtf8)) {
+        if (!m_chatManager.sendMessage(text.toUtf8().toStdString())) {
+            if (m_connectedBadge) m_connectedBadge->setText("Lỗi kết nối");
+            appendSystemNotice("Không thể gửi tin nhắn tới " + targetName + " (lỗi kết nối TCP).", true);
+            return;
+        }
+        if (m_connectedBadge) m_connectedBadge->setText("Đã kết nối");
+        const QString now = QDateTime::currentDateTime().toString("hh:mm");
+        appendChatMessage(m_myName, text, now, true);
+        m_messageInput->clear();
+        m_messageInput->setFocus();
         return;
     }
 
-    if (m_connectedBadge) m_connectedBadge->setText("Đã kết nối");
+    // Neu ket noi TCP chua mo hoac vua ngat, ket noi lai tren luong nen de tranh do UI 3 giay
+    const int colonIdx = targetKey.lastIndexOf(':');
+    if (colonIdx <= 0 || colonIdx + 1 >= targetKey.size()) {
+        appendSystemNotice("Địa chỉ kết nối không hợp lệ.", true);
+        return;
+    }
 
-    const QString now = QDateTime::currentDateTime().toString("hh:mm");
-    appendChatMessage(m_myName, text, now, true);
+    const std::string targetIp = targetKey.left(colonIdx).toStdString();
+    const int targetPort = targetKey.mid(colonIdx + 1).toInt();
+    const std::uint64_t epoch = m_sessionId.load();
+    if (m_connectedBadge) m_connectedBadge->setText("Đang kết nối...");
     m_messageInput->clear();
     m_messageInput->setFocus();
+
+    QPointer<MainWindow> self(this);
+    launchConnectTask([this, self, epoch, targetIp, targetPort, targetKey, targetName, text]() {
+        const bool connected = (m_chatManager.getOrCreateConnection(targetIp, targetPort) != nullptr);
+        QMetaObject::invokeMethod(self, [self, epoch, targetKey, targetName, text, connected]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            if (!connected) {
+                if (w->m_currentPeerKey == targetKey) {
+                    if (w->m_connectedBadge) w->m_connectedBadge->setText("Lỗi kết nối");
+                    w->appendSystemNotice("Không thể gửi tin nhắn tới " + targetName + " (lỗi kết nối TCP).", true);
+                }
+                return;
+            }
+            if (w->m_currentPeerKey != targetKey) {
+                return;
+            }
+            if (!w->m_chatManager.sendMessage(text.toUtf8().toStdString())) {
+                if (w->m_connectedBadge) w->m_connectedBadge->setText("Lỗi kết nối");
+                w->appendSystemNotice("Không thể gửi tin nhắn tới " + targetName + " (lỗi kết nối TCP).", true);
+                return;
+            }
+            if (w->m_connectedBadge) w->m_connectedBadge->setText("Đã kết nối");
+            const QString now = QDateTime::currentDateTime().toString("hh:mm");
+            w->appendChatMessage(w->m_myName, text, now, true);
+        }, Qt::QueuedConnection);
+    });
+}
+
+void MainWindow::startFileTransferUi(const QString& filePath, const QString& fileName, qint64 fileSize, const QString& targetKey) {
+    ++m_activeFileTransfers;
+    if (m_hideProgressTimer) {
+        m_hideProgressTimer->stop();
+    }
+    m_sendFileBtn->setEnabled(false);
+    setFileProgress(0, QString("Đang gửi %1 (%2)...").arg(fileName, formatFileSize(fileSize)));
+
+    const std::uint64_t epoch = m_sessionId.load();
+    QPointer<MainWindow> self(this);
+    m_chatManager.sendFile(
+        filePath.toUtf8().toStdString(),
+        [self, epoch, fileName](int percent) {
+            QMetaObject::invokeMethod(self, [self, epoch, fileName, percent]() {
+                MainWindow* w = self.data();
+                if (!w || w->m_sessionId.load() != epoch) return;
+                if (w->m_hideProgressTimer) w->m_hideProgressTimer->stop();
+                w->setFileProgress(percent, QString("Đang gửi %1 (%2%)...").arg(fileName).arg(percent));
+            }, Qt::QueuedConnection);
+        },
+        [self, epoch, fileName, targetKey](bool success, const std::string& err) {
+            QMetaObject::invokeMethod(self, [self, epoch, fileName, targetKey, success, err]() {
+                MainWindow* w = self.data();
+                if (!w || w->m_sessionId.load() != epoch) return;
+                w->m_sendFileBtn->setEnabled(!w->m_currentPeerKey.isEmpty());
+
+                if (success) {
+                    w->setFileProgress(100, QString("Đã gửi %1 thành công!").arg(fileName));
+                    if (w->m_currentPeerKey == targetKey) {
+                        const auto hist = w->m_chatManager.getHistory(targetKey.toUtf8().toStdString());
+                        if (hist.size() > w->m_renderedMsgCount) {
+                            const QString now = QDateTime::currentDateTime().toString("hh:mm");
+                            w->appendChatMessage(w->m_myName, QString("[File đính kèm] %1").arg(fileName), now, true);
+                        }
+                    }
+                    w->finishOneFileTransferUi(2000);
+                } else {
+                    w->finishOneFileTransferUi(0);
+                    QMessageBox::warning(w, "Lỗi gửi file",
+                        QString("Không thể gửi %1: %2")
+                            .arg(fileName)
+                            .arg(QString::fromUtf8(err.c_str())));
+                }
+            }, Qt::QueuedConnection);
+        }
+    );
 }
 
 void MainWindow::onSendFileClicked() {
@@ -1068,41 +1321,48 @@ void MainWindow::onSendFileClicked() {
     const QString fileName = info.fileName();
     const qint64 fileSize = info.size();
     const QString targetKey = m_currentPeerKey;
+    const std::string targetKeyUtf8 = targetKey.toUtf8().toStdString();
 
+    if (m_chatManager.isPeerConnected(targetKeyUtf8)) {
+        startFileTransferUi(filePath, fileName, fileSize, targetKey);
+        return;
+    }
+
+    const int colonIdx = targetKey.lastIndexOf(':');
+    if (colonIdx <= 0 || colonIdx + 1 >= targetKey.size()) {
+        QMessageBox::warning(this, "Lỗi gửi file", "Địa chỉ người nhận không hợp lệ.");
+        return;
+    }
+
+    const std::string targetIp = targetKey.left(colonIdx).toStdString();
+    const int targetPort = targetKey.mid(colonIdx + 1).toInt();
+    const std::uint64_t epoch = m_sessionId.load();
     m_sendFileBtn->setEnabled(false);
-    setFileProgress(0, QString("Đang gửi %1 (%2 KB)...").arg(fileName).arg(fileSize / 1024));
+    if (m_connectedBadge) m_connectedBadge->setText("Đang kết nối...");
 
     QPointer<MainWindow> self(this);
-    m_chatManager.sendFile(
-        filePath.toUtf8().toStdString(),
-        [self, fileName](int percent) {
-            QMetaObject::invokeMethod(self, [self, fileName, percent]() {
-                if (!self) return;
-                self->setFileProgress(percent, QString("Đang gửi %1 (%2%)...").arg(fileName).arg(percent));
-            }, Qt::QueuedConnection);
-        },
-        [self, fileName, targetKey](bool success, const std::string& err) {
-            QMetaObject::invokeMethod(self, [self, fileName, targetKey, success, err]() {
-                if (!self) return;
-                self->m_sendFileBtn->setEnabled(!self->m_currentPeerKey.isEmpty());
-
-                if (success) {
-                    self->setFileProgress(100, QString("Đã gửi %1 thành công!").arg(fileName));
-                    if (self->m_currentPeerKey == targetKey) {
-                        const QString now = QDateTime::currentDateTime().toString("hh:mm");
-                        self->appendChatMessage(self->m_myName, QString("[File đính kèm] %1").arg(fileName), now, true);
-                    }
-                    QTimer::singleShot(2000, self, &MainWindow::hideFileProgress);
-                } else {
-                    self->hideFileProgress();
-                    QMessageBox::warning(self, "Lỗi gửi file",
-                        QString("Không thể gửi %1: %2")
-                            .arg(fileName)
-                            .arg(QString::fromUtf8(err.c_str())));
+    launchConnectTask([this, self, epoch, targetIp, targetPort, filePath, fileName, fileSize, targetKey]() {
+        const bool connected = (m_chatManager.getOrCreateConnection(targetIp, targetPort) != nullptr);
+        QMetaObject::invokeMethod(self, [self, epoch, filePath, fileName, fileSize, targetKey, connected]() {
+            MainWindow* w = self.data();
+            if (!w || w->m_sessionId.load() != epoch) return;
+            if (!connected) {
+                w->m_sendFileBtn->setEnabled(!w->m_currentPeerKey.isEmpty());
+                if (w->m_currentPeerKey == targetKey && w->m_connectedBadge) {
+                    w->m_connectedBadge->setText("Lỗi kết nối");
                 }
-            }, Qt::QueuedConnection);
-        }
-    );
+                QMessageBox::warning(w, "Lỗi gửi file",
+                    QString("Không thể gửi %1: Không thể kết nối TCP tới người nhận").arg(fileName));
+                return;
+            }
+            if (w->m_currentPeerKey != targetKey) {
+                w->m_sendFileBtn->setEnabled(!w->m_currentPeerKey.isEmpty());
+                return;
+            }
+            if (w->m_connectedBadge) w->m_connectedBadge->setText("Đã kết nối");
+            w->startFileTransferUi(filePath, fileName, fileSize, targetKey);
+        }, Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::onPeerSelected(QListWidgetItem* item) {
@@ -1135,6 +1395,7 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
         }
         delete layoutItem;
     }
+    m_renderedMsgCount = 0;
 
     appendSystemNotice(QString("Đã chọn trò chuyện với %1.").arg(m_currentPeerName), false);
 
@@ -1163,17 +1424,19 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
             const int targetPort = m_currentPeerKey.mid(colonIdx + 1).toInt();
             const QString targetKey = m_currentPeerKey;
             const QString targetName = m_currentPeerName;
+            const std::uint64_t epoch = m_sessionId.load();
             QPointer<MainWindow> self(this);
 
-            m_connectThreads.emplace_back([this, self, targetIp, targetPort, targetKey, targetName]() {
+            launchConnectTask([this, self, epoch, targetIp, targetPort, targetKey, targetName]() {
                 const bool ok = (m_chatManager.getOrCreateConnection(targetIp, targetPort) != nullptr);
-                QMetaObject::invokeMethod(self, [self, targetKey, targetName, ok]() {
-                    if (!self || self->m_currentPeerKey != targetKey) return;
+                QMetaObject::invokeMethod(self, [self, epoch, targetKey, targetName, ok]() {
+                    MainWindow* w = self.data();
+                    if (!w || w->m_sessionId.load() != epoch || w->m_currentPeerKey != targetKey) return;
                     if (ok) {
-                        if (self->m_connectedBadge) self->m_connectedBadge->setText("Đã kết nối");
+                        if (w->m_connectedBadge) w->m_connectedBadge->setText("Đã kết nối");
                     } else {
-                        if (self->m_connectedBadge) self->m_connectedBadge->setText("Lỗi kết nối");
-                        self->appendSystemNotice(
+                        if (w->m_connectedBadge) w->m_connectedBadge->setText("Lỗi kết nối");
+                        w->appendSystemNotice(
                             QString("Không thể mở kết nối TCP tới %1 (%2). Người này có thể đã offline hoặc bị chặn Firewall.")
                                 .arg(targetName, targetKey),
                             true
@@ -1194,6 +1457,7 @@ void MainWindow::onLeaveChatClicked() {
 
     m_currentPeerKey.clear();
     m_currentPeerName.clear();
+    m_renderedMsgCount = 0;
     m_peerListWidget->clearSelection();
 
     m_partnerHeaderLabel->setText("Chưa chọn người nhận");
@@ -1244,7 +1508,9 @@ void MainWindow::onToggleTheme() {
             #connectedBadge { background-color: #233644; color: #0084FF; border-radius: 12px; padding: 4px 12px; font-weight: 700; }
             #leaveChatBtn { background-color: #383A40; color: #DBDEE1; border: 1px solid #4E5058; border-radius: 14px; padding: 6px 12px; font-weight: 600; }
             #disconnectBtn { background-color: #3C2224; color: #F23F43; border: none; border-radius: 14px; padding: 6px 14px; font-weight: 700; }
-            #themeBtn, #attachBtn { background-color: #383A40; color: #DBDEE1; border: none; border-radius: 17px; }
+            #notifyBanner { background-color: #233644; color: #63B3ED; border: 1px solid #2B6CB0; border-radius: 10px; font-size: 12px; font-weight: 600; padding: 0 12px; }
+            #themeBtn { background-color: #383A40; color: #DBDEE1; border: none; border-radius: 17px; font-size: 14px; }
+            #attachBtn { background-color: #383A40; color: #DBDEE1; border: none; border-radius: 19px; font-size: 20px; font-weight: 600; }
             #messageInput { background-color: #383A40; border: 1.5px solid transparent; border-radius: 21px; padding: 0 16px; color: #FFFFFF; }
             #messageInput:focus { border: 1.5px solid #5865F2; }
             #sendBtn { background-color: #5865F2; color: #FFFFFF; border: none; border-radius: 20px; font-size: 15px; }
@@ -1259,9 +1525,18 @@ void MainWindow::onToggleTheme() {
 }
 
 void MainWindow::onDisconnectClicked() {
+    m_sessionId.fetch_add(1);
+    if (m_hideProgressTimer) {
+        m_hideProgressTimer->stop();
+    }
     m_UdpDiscovery.stop();
     m_chatManager.clearAllData();
     m_tcpServer.stop();
+    joinAllConnectTasks();
+    m_manualPeers.clear();
+    m_receivingPeers.clear();
+    m_activeFileTransfers = 0;
+    m_renderedMsgCount = 0;
 
     m_currentPeerKey.clear();
     m_currentPeerName.clear();

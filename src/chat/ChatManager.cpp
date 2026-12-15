@@ -178,6 +178,7 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
         const std::string authKey = locked->getPeerIp() + ":" + std::to_string(port);
 
         std::function<void(const std::string&, const std::string&, int)> authCb;
+        std::shared_ptr<TcpConnection> deadReplacedConn;
         {
             std::lock_guard<std::mutex> lock(m_chatMutex);
             *sharedPeerKey = authKey;
@@ -191,7 +192,7 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
             auto existingIt = m_connections.find(authKey);
             if (existingIt == m_connections.end() || !existingIt->second || !existingIt->second->isConnected()) {
                 if (existingIt != m_connections.end() && existingIt->second && existingIt->second != locked) {
-                    m_retiredConnections.push_back(existingIt->second);
+                    deadReplacedConn = existingIt->second;
                 }
                 m_connections[authKey] = locked;
             } else if (existingIt->second != locked) {
@@ -200,6 +201,10 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
             }
 
             authCb = onPeerAuthenticated;
+        }
+
+        if (deadReplacedConn) {
+            deadReplacedConn->close();
         }
 
         if (authCb) {
@@ -454,19 +459,36 @@ void ChatManager::handleIncomingConnection(SOCKET clientSock, const std::string&
     conn->setDownloadDir(downloadDir);
     attachCallbacks(conn, "");
 
+    // Gui AUTH truoc khi bat dau vong nhan de dam bao AUTH luon di truoc moi phan hoi
+    if (!conn->sendAuth(myName, myPort)) {
+        conn->close();
+        return;
+    }
+
+    bool shouldClose = false;
     {
         std::lock_guard<std::mutex> lock(m_chatMutex);
-        m_pendingConnections.push_back(conn);
+        if (m_shuttingDown.load()) {
+            shouldClose = true;
+        } else {
+            m_pendingConnections.push_back(conn);
+            m_trackedConnections.erase(
+                std::remove_if(m_trackedConnections.begin(), m_trackedConnections.end(),
+                               [](const std::weak_ptr<TcpConnection>& wp) { return wp.expired(); }),
+                m_trackedConnections.end());
+            m_trackedConnections.push_back(conn);
+        }
+    }
+
+    if (shouldClose) {
+        conn->close();
+        return;
     }
 
     conn->start();
-    if (!conn->sendAuth(myName, myPort)) {
-        removeConnectionInstance(conn.get(), "");
-        conn->close();
-    }
 }
 
-TcpConnection* ChatManager::getOrCreateConnection(const std::string& ip, int port) {
+std::shared_ptr<TcpConnection> ChatManager::getOrCreateConnection(const std::string& ip, int port) {
     if (ip.empty() || port <= 0 || port > 65535 || m_shuttingDown.load()) {
         return nullptr;
     }
@@ -480,7 +502,7 @@ TcpConnection* ChatManager::getOrCreateConnection(const std::string& ip, int por
         std::lock_guard<std::mutex> lock(m_chatMutex);
         auto it = m_connections.find(peerKey);
         if (it != m_connections.end() && it->second && it->second->isConnected()) {
-            return it->second.get();
+            return it->second;
         }
         myName = m_myName;
         myPort = m_myTcpPort;
@@ -496,7 +518,14 @@ TcpConnection* ChatManager::getOrCreateConnection(const std::string& ip, int por
     newConn->setDownloadDir(downloadDir);
     attachCallbacks(newConn, peerKey);
 
+    // Gui AUTH truoc khi dua vao m_connections de khong bao gio bi sendMessage() vuot mat AUTH
+    if (!newConn->sendAuth(myName, myPort)) {
+        newConn->close();
+        return nullptr;
+    }
+
     std::shared_ptr<TcpConnection> activeConn;
+    std::shared_ptr<TcpConnection> deadReplacedConn;
     bool needCloseNew = false;
     {
         std::lock_guard<std::mutex> lock(m_chatMutex);
@@ -509,27 +538,30 @@ TcpConnection* ChatManager::getOrCreateConnection(const std::string& ip, int por
                 needCloseNew = true;
             } else {
                 if (it != m_connections.end() && it->second) {
-                    m_retiredConnections.push_back(it->second);
+                    deadReplacedConn = it->second;
                 }
                 m_connections[peerKey] = newConn;
+                m_trackedConnections.erase(
+                    std::remove_if(m_trackedConnections.begin(), m_trackedConnections.end(),
+                                   [](const std::weak_ptr<TcpConnection>& wp) { return wp.expired(); }),
+                    m_trackedConnections.end());
+                m_trackedConnections.push_back(newConn);
                 activeConn = newConn;
             }
         }
     }
 
+    if (deadReplacedConn) {
+        deadReplacedConn->close();
+    }
+
     if (needCloseNew) {
         newConn->close();
-        return activeConn.get();
+        return activeConn;
     }
 
     newConn->start();
-    if (!newConn->sendAuth(myName, myPort)) {
-        removeConnectionInstance(newConn.get(), peerKey);
-        newConn->close();
-        return nullptr;
-    }
-
-    return newConn.get();
+    return newConn;
 }
 
 bool ChatManager::sendMessage(const std::string& text) {
@@ -557,15 +589,10 @@ bool ChatManager::sendMessage(const std::string& text) {
         if (!parsePeerKey(partnerKey, ip, port)) {
             return false;
         }
-        if (!getOrCreateConnection(ip, port)) {
+        conn = getOrCreateConnection(ip, port);
+        if (!conn || !conn->isConnected()) {
             return false;
         }
-        std::lock_guard<std::mutex> lock(m_chatMutex);
-        auto it = m_connections.find(partnerKey);
-        if (it == m_connections.end() || !it->second || !it->second->isConnected()) {
-            return false;
-        }
-        conn = it->second;
     }
 
     if (!conn->sendMsg(text)) {
@@ -606,16 +633,18 @@ void ChatManager::sendFile(const std::string& filePath,
     if (!conn) {
         std::string ip;
         int port = 0;
-        if (!parsePeerKey(partnerKey, ip, port) || !getOrCreateConnection(ip, port)) {
+        if (!parsePeerKey(partnerKey, ip, port)) {
             if (onFinished) {
                 onFinished(false, "Không thể kết nối TCP tới người nhận");
             }
             return;
         }
-        std::lock_guard<std::mutex> lock(m_chatMutex);
-        auto it = m_connections.find(partnerKey);
-        if (it != m_connections.end() && it->second && it->second->isConnected()) {
-            conn = it->second;
+        conn = getOrCreateConnection(ip, port);
+        if (!conn || !conn->isConnected()) {
+            if (onFinished) {
+                onFinished(false, "Không thể kết nối TCP tới người nhận");
+            }
+            return;
         }
     }
 
@@ -696,26 +725,29 @@ void ChatManager::disconnectPeer(const std::string& peerKey) {
 void ChatManager::closeAllConnections() {
     m_shuttingDown.store(true);
     std::vector<std::shared_ptr<TcpConnection>> toClose;
+    auto addUnique = [&toClose](const std::shared_ptr<TcpConnection>& conn) {
+        if (conn && std::find(toClose.begin(), toClose.end(), conn) == toClose.end()) {
+            toClose.push_back(conn);
+        }
+    };
     {
         std::lock_guard<std::mutex> lock(m_chatMutex);
         for (auto& pair : m_connections) {
-            if (pair.second) {
-                toClose.push_back(pair.second);
-            }
+            addUnique(pair.second);
         }
         for (auto& conn : m_pendingConnections) {
-            if (conn) {
-                toClose.push_back(conn);
-            }
+            addUnique(conn);
         }
         for (auto& conn : m_retiredConnections) {
-            if (conn) {
-                toClose.push_back(conn);
-            }
+            addUnique(conn);
+        }
+        for (auto& wp : m_trackedConnections) {
+            addUnique(wp.lock());
         }
         m_connections.clear();
         m_pendingConnections.clear();
         m_retiredConnections.clear();
+        m_trackedConnections.clear();
     }
 
     for (auto& conn : toClose) {
