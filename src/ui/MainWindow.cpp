@@ -742,14 +742,6 @@ void MainWindow::setupUi() {
     headerLayout->addWidget(m_connectedBadge);
     headerLayout->addSpacing(8);
 
-    m_leaveChatBtn = new QPushButton("Rời chat", chatHeader);
-    m_leaveChatBtn->setObjectName("leaveChatBtn");
-    m_leaveChatBtn->setCursor(Qt::PointingHandCursor);
-    m_leaveChatBtn->setFixedHeight(34);
-    m_leaveChatBtn->setVisible(false);
-    headerLayout->addWidget(m_leaveChatBtn);
-    headerLayout->addSpacing(8);
-
     m_disconnectBtn = new QPushButton("Ngắt kết nối", chatHeader);
     m_disconnectBtn->setObjectName("disconnectBtn");
     m_disconnectBtn->setCursor(Qt::PointingHandCursor);
@@ -842,7 +834,6 @@ void MainWindow::setupUi() {
     connect(m_messageInput, &QLineEdit::returnPressed, this, &MainWindow::onSendMessageClicked);
     connect(m_sendFileBtn, &QPushButton::clicked, this, &MainWindow::onSendFileClicked);
     connect(m_peerListWidget, &QListWidget::itemClicked, this, &MainWindow::onPeerSelected);
-    connect(m_leaveChatBtn, &QPushButton::clicked, this, &MainWindow::onLeaveChatClicked);
     connect(m_disconnectBtn, &QPushButton::clicked, this, &MainWindow::onDisconnectClicked);
     connect(m_statusCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onStatusChanged);
 }
@@ -852,6 +843,32 @@ void MainWindow::applyStyleSheet() {
         QWidget {
             font-family: 'Segoe UI', Arial, sans-serif;
             color: #050505;
+        }
+
+        QMessageBox {
+            background-color: #FFFFFF;
+            color: #050505;
+        }
+
+        QMessageBox QLabel {
+            color: #050505;
+            font-size: 13px;
+            background: transparent;
+        }
+
+        QMessageBox QPushButton {
+            background-color: #0084FF;
+            color: #FFFFFF;
+            border: none;
+            border-radius: 8px;
+            padding: 6px 18px;
+            font-size: 13px;
+            font-weight: 600;
+            min-width: 72px;
+        }
+
+        QMessageBox QPushButton:hover {
+            background-color: #0073E6;
         }
 
         #centralWidget {
@@ -968,20 +985,6 @@ void MainWindow::applyStyleSheet() {
             padding: 4px 12px;
             font-size: 12px;
             font-weight: 700;
-        }
-
-        #leaveChatBtn {
-            background-color: #F0F2F5;
-            color: #050505;
-            border: 1px solid #CCD0D5;
-            border-radius: 14px;
-            padding: 6px 12px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-
-        #leaveChatBtn:hover {
-            background-color: #E4E6EB;
         }
 
         #notifyBanner {
@@ -1633,9 +1636,6 @@ void MainWindow::removePeer(const QString& peerKey) {
         if (m_connectedBadge) {
             m_connectedBadge->setVisible(false);
         }
-        if (m_leaveChatBtn) {
-            m_leaveChatBtn->setVisible(false);
-        }
 
         m_messageInput->setEnabled(false);
         m_messageInput->setPlaceholderText("Người bạn này đã thoát. Hãy chọn bạn khác...");
@@ -1857,9 +1857,6 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
         m_connectedBadge->setVisible(true);
         m_connectedBadge->setText(m_chatManager.isPeerConnected(peerKeyUtf8) ? "Đã kết nối" : "Đang kết nối...");
     }
-    if (m_leaveChatBtn) {
-        m_leaveChatBtn->setVisible(true);
-    }
 
     while (m_messagesLayout->count() > 1) {
         QLayoutItem* layoutItem = m_messagesLayout->takeAt(0);
@@ -1932,40 +1929,6 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
     }
 }
 
-void MainWindow::onLeaveChatClicked() {
-    if (m_currentPeerKey.isEmpty()) return;
-
-    const QString leftName = m_currentPeerName;
-    m_chatManager.disconnectPeer(m_currentPeerKey.toUtf8().toStdString());
-    m_chatManager.selectPartner("");
-
-    m_currentPeerKey.clear();
-    m_currentPeerName.clear();
-    m_renderedMsgCount = 0;
-    m_peerListWidget->clearSelection();
-
-    m_partnerHeaderLabel->setText("Chưa chọn người nhận");
-    m_partnerStatusLabel->setText("Nhấp vào bạn bè bên trái để bắt đầu nhắn tin hoặc gửi file");
-    if (m_connectedBadge) m_connectedBadge->setVisible(false);
-    if (m_leaveChatBtn) m_leaveChatBtn->setVisible(false);
-
-    m_messageInput->clear();
-    m_messageInput->setEnabled(false);
-    m_messageInput->setPlaceholderText("Nhấp vào bạn bè bên trái để bắt đầu chat...");
-    m_sendBtn->setEnabled(false);
-    m_sendFileBtn->setEnabled(false);
-
-    while (m_messagesLayout->count() > 1) {
-        QLayoutItem* layoutItem = m_messagesLayout->takeAt(0);
-        if (layoutItem->widget()) {
-            delete layoutItem->widget();
-        }
-        delete layoutItem;
-    }
-
-    showNotification(QString("Đã đóng phiên trò chuyện với %1.").arg(leftName), false);
-}
-
 void MainWindow::onToggleTheme() {
     m_isDarkMode = !m_isDarkMode;
 
@@ -1973,6 +1936,9 @@ void MainWindow::onToggleTheme() {
         m_themeBtn->setText("☀️");
         setStyleSheet(R"(
             QWidget { font-family: 'Segoe UI', Arial, sans-serif; color: #DBDEE1; }
+            QMessageBox { background-color: #2B2D31; color: #DBDEE1; }
+            QMessageBox QLabel { color: #DBDEE1; font-size: 13px; background: transparent; }
+            QMessageBox QPushButton { background-color: #5865F2; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 18px; font-weight: 600; min-width: 72px; }
             #centralWidget { background-color: #1E1F22; }
             #userCard, #chatHeaderCard, #chatScrollArea, #chatScrollContent, #peerListWidget, #fileEmbed {
                 background-color: #2B2D31; border: 1px solid #1F2023; border-radius: 14px;
@@ -1989,7 +1955,6 @@ void MainWindow::onToggleTheme() {
             #unreadBadge { background-color: #E02424; color: #FFFFFF; border-radius: 11px; padding: 0px; font-size: 11px; font-weight: 700; }
             #chatPartnerTitle { font-size: 16px; font-weight: 700; color: #FFFFFF; }
             #connectedBadge { background-color: #233644; color: #0084FF; border-radius: 12px; padding: 4px 12px; font-weight: 700; }
-            #leaveChatBtn { background-color: #383A40; color: #DBDEE1; border: 1px solid #4E5058; border-radius: 14px; padding: 6px 12px; font-weight: 600; }
             #disconnectBtn { background-color: #3C2224; color: #F23F43; border: none; border-radius: 14px; padding: 6px 14px; font-weight: 700; }
             #notifyBanner { background-color: #233644; color: #63B3ED; border: 1px solid #2B6CB0; border-radius: 10px; font-size: 12px; font-weight: 600; padding: 0 12px; }
             #themeBtn { background-color: #383A40; color: #DBDEE1; border: none; border-radius: 17px; font-size: 14px; }
@@ -2033,9 +1998,6 @@ void MainWindow::onDisconnectClicked() {
     m_partnerStatusLabel->setText("Nhấp vào bạn bè bên trái để bắt đầu nhắn tin hoặc gửi file");
     if (m_connectedBadge) {
         m_connectedBadge->setVisible(false);
-    }
-    if (m_leaveChatBtn) {
-        m_leaveChatBtn->setVisible(false);
     }
     if (m_notifyBanner) {
         m_notifyBanner->setVisible(false);

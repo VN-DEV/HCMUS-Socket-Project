@@ -110,9 +110,31 @@ void SetupDialog::setupUi() {
 
 void SetupDialog::applyStyleSheet() {
     QString qss = R"(
-        QDialog {
+        QDialog, QMessageBox {
             background-color: #FFFFFF;
+            color: #050505;
             font-family: 'Segoe UI', Arial, sans-serif;
+        }
+
+        QMessageBox QLabel {
+            color: #050505;
+            font-size: 13px;
+            background: transparent;
+        }
+
+        QMessageBox QPushButton {
+            background-color: #0084FF;
+            color: #FFFFFF;
+            border: none;
+            border-radius: 8px;
+            padding: 6px 18px;
+            font-size: 13px;
+            font-weight: 600;
+            min-width: 72px;
+        }
+
+        QMessageBox QPushButton:hover {
+            background-color: #0073E6;
         }
 
         #dialogTitle {
@@ -241,6 +263,7 @@ void SetupDialog::onJoinClicked() {
 
     int port = m_portSpinBox->value();
     if (!isPortAvailable(port)) {
+        onPortChanged(port);
         QMessageBox::critical(this, "Lỗi cổng TCP", "Cổng " + QString::number(port) + " hiện đang được ứng dụng khác sử dụng!");
         return;
     }

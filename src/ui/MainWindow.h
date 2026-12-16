@@ -65,7 +65,6 @@ private slots:
     void onPeerSelected(QListWidgetItem* item);
     void onRefreshPeerList();
     void onStatusChanged(int index);
-    void onLeaveChatClicked();
     void onToggleTheme();
     void onDisconnectClicked();
 
@@ -103,7 +102,6 @@ private:
     QLabel* m_partnerHeaderLabel = nullptr;
     QLabel* m_partnerStatusLabel = nullptr;
     QLabel* m_connectedBadge = nullptr;
-    QPushButton* m_leaveChatBtn = nullptr;
     QPushButton* m_disconnectBtn = nullptr;
     QPushButton* m_themeBtn = nullptr;
     QLabel* m_notifyBanner = nullptr;
