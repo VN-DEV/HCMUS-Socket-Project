@@ -4,7 +4,6 @@
 #include <QHBoxLayout>
 #include <QSplitter>
 #include <QFileDialog>
-#include <QInputDialog>
 #include <QMessageBox>
 #include <QDateTime>
 #include <QDir>
@@ -163,12 +162,16 @@ public:
         setFlat(true);
         setStyleSheet("border: none; background: transparent;");
         if (category == FileCategory::Image && !m_pixmap.isNull()) {
-            const QSize scaled = m_pixmap.size().scaled(332, 210, Qt::KeepAspectRatio);
-            setFixedSize(qMax(160, scaled.width()), qMax(96, scaled.height()));
+            constexpr int targetW = 396;
+            const int naturalH = (m_pixmap.width() > 0)
+                ? static_cast<int>((static_cast<qint64>(m_pixmap.height()) * targetW) / m_pixmap.width())
+                : 240;
+            const int targetH = qBound(180, naturalH, 340);
+            setFixedSize(targetW, targetH);
         } else if (category == FileCategory::Video) {
-            setFixedSize(332, 166);
+            setFixedSize(396, 210);
         } else {
-            setFixedSize(332, 62);
+            setFixedSize(396, 66);
         }
     }
 
@@ -186,7 +189,7 @@ protected:
 
         if (m_category == FileCategory::Image && !m_pixmap.isNull()) {
             p.fillRect(r, QColor("#0F172A"));
-            const QPixmap scaled = m_pixmap.scaled(size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            const QPixmap scaled = m_pixmap.scaled(size(), Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
             const int x = (width() - scaled.width()) / 2;
             const int y = (height() - scaled.height()) / 2;
             p.drawPixmap(x, y, scaled);
@@ -691,21 +694,9 @@ void MainWindow::setupUi() {
 
     leftLayout->addWidget(userCard);
 
-    QHBoxLayout* peerHeaderRow = new QHBoxLayout();
-    peerHeaderRow->setContentsMargins(0, 0, 0, 0);
     m_peerCountLabel = new QLabel("Bạn bè trong mạng LAN  <font color='#0084FF'><b>(0)</b></font>", leftPanel);
     m_peerCountLabel->setObjectName("peerCountLabel");
-
-    m_connectIpBtn = new QPushButton("+ IP", leftPanel);
-    m_connectIpBtn->setObjectName("connectIpBtn");
-    m_connectIpBtn->setToolTip("Kết nối trực tiếp theo IP:Port nếu Wi-Fi chặn broadcast");
-    m_connectIpBtn->setFixedHeight(24);
-    m_connectIpBtn->setCursor(Qt::PointingHandCursor);
-
-    peerHeaderRow->addWidget(m_peerCountLabel);
-    peerHeaderRow->addStretch(1);
-    peerHeaderRow->addWidget(m_connectIpBtn);
-    leftLayout->addLayout(peerHeaderRow);
+    leftLayout->addWidget(m_peerCountLabel);
 
     m_peerListWidget = new QListWidget(leftPanel);
     m_peerListWidget->setObjectName("peerListWidget");
@@ -853,7 +844,6 @@ void MainWindow::setupUi() {
     connect(m_peerListWidget, &QListWidget::itemClicked, this, &MainWindow::onPeerSelected);
     connect(m_leaveChatBtn, &QPushButton::clicked, this, &MainWindow::onLeaveChatClicked);
     connect(m_disconnectBtn, &QPushButton::clicked, this, &MainWindow::onDisconnectClicked);
-    connect(m_connectIpBtn, &QPushButton::clicked, this, &MainWindow::onConnectIpClicked);
     connect(m_statusCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::onStatusChanged);
 }
 
@@ -907,20 +897,6 @@ void MainWindow::applyStyleSheet() {
             font-weight: 700;
             color: #050505;
             padding-left: 2px;
-        }
-
-        #connectIpBtn {
-            background-color: #EBF5FF;
-            color: #0084FF;
-            border: 1px solid #90CDF4;
-            border-radius: 10px;
-            padding: 2px 10px;
-            font-size: 11.5px;
-            font-weight: 700;
-        }
-
-        #connectIpBtn:hover {
-            background-color: #D6EBFF;
         }
 
         #peerListWidget {
@@ -1263,7 +1239,7 @@ void MainWindow::renderFileBubble(const QString& sender,
 
     QFrame* card = new QFrame(rowWidget);
     card->setObjectName(isMine ? "myFileCard" : "peerFileCard");
-    card->setFixedWidth(356);
+    card->setFixedWidth(420);
 
     QVBoxLayout* cardLayout = new QVBoxLayout(card);
     cardLayout->setContentsMargins(12, 12, 12, 10);
@@ -1320,7 +1296,7 @@ void MainWindow::renderFileBubble(const QString& sender,
     nameFont.setPixelSize(13);
     nameFont.setBold(true);
     const QFontMetrics fm(nameFont);
-    const QString elidedName = fm.elidedText(fileName, Qt::ElideMiddle, 200);
+    const QString elidedName = fm.elidedText(fileName, Qt::ElideMiddle, 260);
 
     QLabel* nameLabel = new QLabel(elidedName, card);
     nameLabel->setObjectName("fileCardName");
@@ -1519,72 +1495,6 @@ void MainWindow::setMyProfile(const QString& name, const QString& ip, int port) 
 void MainWindow::onStatusChanged(int index) {
     const std::string status = (index == 1) ? "away" : "online";
     m_UdpDiscovery.setStatus(status);
-}
-
-void MainWindow::onConnectIpClicked() {
-    bool ok = false;
-    const QString input = QInputDialog::getText(
-        this,
-        "Kết nối trực tiếp qua IP",
-        "Nhập địa chỉ IP:Port của máy bạn bè (ví dụ 10.232.6.68:5001):",
-        QLineEdit::Normal,
-        "",
-        &ok
-    ).trimmed();
-
-    if (!ok || input.isEmpty()) {
-        return;
-    }
-
-    const int colonIdx = input.lastIndexOf(':');
-    if (colonIdx <= 0 || colonIdx + 1 >= input.size()) {
-        QMessageBox::warning(this, "Định dạng không hợp lệ", "Vui lòng nhập đúng định dạng IP:Port (ví dụ: 192.168.1.15:5001).");
-        return;
-    }
-
-    const QString ip = input.left(colonIdx).trimmed();
-    bool portOk = false;
-    const int port = input.mid(colonIdx + 1).trimmed().toInt(&portOk);
-    if (!portOk || port < 1 || port > 65535) {
-        QMessageBox::warning(this, "Cổng không hợp lệ", "Cổng TCP phải nằm trong khoảng 1 đến 65535.");
-        return;
-    }
-
-    m_UdpDiscovery.addUnicastTarget(ip.toStdString());
-    showNotification(QString("Đang kết nối TCP tới %1:%2...").arg(ip).arg(port), false);
-
-    const std::uint64_t epoch = m_sessionId.load();
-    const std::string ipStd = ip.toStdString();
-    QPointer<MainWindow> self(this);
-
-    launchConnectTask([this, self, epoch, ip, ipStd, port]() {
-        auto conn = m_chatManager.getOrCreateConnection(ipStd, port);
-        const std::string resolvedName = conn ? conn->getPeerName() : "";
-        const bool connected = (conn != nullptr);
-
-        QMetaObject::invokeMethod(self, [self, epoch, ip, port, resolvedName, connected]() {
-            MainWindow* w = self.data();
-            if (!w || w->m_sessionId.load() != epoch) return;
-            if (!connected) {
-                QMessageBox::warning(
-                    w,
-                    "Không thể kết nối",
-                    QString("Không thể kết nối TCP tới %1:%2.\n\n"
-                            "Nếu 2 máy đang dùng Wi-Fi trường học (chặn kết nối giữa các máy), hãy thử dùng Điểm phát sóng di động (Hotspot) điện thoại và kiểm tra Windows Firewall.")
-                        .arg(ip)
-                        .arg(port)
-                );
-                return;
-            }
-
-            const QString key = ip + ":" + QString::number(port);
-            w->m_manualPeers.insert(key);
-            const QString peerName = QString::fromUtf8(resolvedName.c_str());
-            const QString displayName = (peerName.isEmpty() || peerName == "Unknown") ? ip : peerName;
-            const int unread = w->m_chatManager.getUnreadCount(key.toUtf8().toStdString());
-            w->addOrUpdatePeer(displayName, ip, port, "online", unread);
-        }, Qt::QueuedConnection);
-    });
 }
 
 void MainWindow::addOrUpdatePeer(const QString& name, const QString& ip, int port, const QString& status, int unreadCount) {
@@ -2071,7 +1981,6 @@ void MainWindow::onToggleTheme() {
             #myProfilePort, #statusTitle, #chatPartnerSubtitle { font-size: 12px; color: #949BA4; }
             #statusCombo { background-color: #313338; border: 1px solid #1F2023; border-radius: 8px; color: #DBDEE1; padding: 4px 8px; }
             #peerCountLabel { font-size: 13px; font-weight: 700; color: #DBDEE1; }
-            #connectIpBtn { background-color: #233644; color: #0084FF; border: 1px solid #0084FF; border-radius: 10px; padding: 2px 10px; font-size: 11.5px; font-weight: 700; }
             #peerListWidget::item { border-radius: 10px; padding: 8px 10px; margin-bottom: 4px; }
             #peerListWidget::item:hover { background-color: #35373C; }
             #peerListWidget::item:selected { background-color: #404249; border: 1px solid #5865F2; }
