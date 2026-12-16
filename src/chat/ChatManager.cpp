@@ -315,6 +315,9 @@ void ChatManager::attachCallbacks(const std::shared_ptr<TcpConnection>& conn, co
                 senderName = nameIt->second;
             }
             fileMsg = ChatMessage(senderName, "[Đã nhận file] " + fileName + " (Lưu tại: " + savePath + ")", false);
+            fileMsg.isFile = true;
+            fileMsg.fileName = fileName;
+            fileMsg.filePath = savePath;
             m_chatHistories[peerKey].push_back(fileMsg);
 
             if (peerKey != m_currentPartnerKey) {
@@ -659,10 +662,14 @@ void ChatManager::sendFile(const std::string& filePath,
     conn->sendFileAsync(
         filePath,
         std::move(onProgress),
-        [this, conn, partnerKey, myName, fileName, onFinished](bool success, const std::string& err) {
+        [this, conn, partnerKey, myName, fileName, filePath, onFinished](bool success, const std::string& err) {
             if (success && !m_shuttingDown.load()) {
                 std::lock_guard<std::mutex> lock(m_chatMutex);
-                m_chatHistories[partnerKey].emplace_back(myName, "[File đính kèm] " + fileName, true);
+                ChatMessage sentFileMsg(myName, "[File đính kèm] " + fileName, true);
+                sentFileMsg.isFile = true;
+                sentFileMsg.fileName = fileName;
+                sentFileMsg.filePath = filePath;
+                m_chatHistories[partnerKey].push_back(std::move(sentFileMsg));
             }
             if (onFinished) {
                 onFinished(success, err);

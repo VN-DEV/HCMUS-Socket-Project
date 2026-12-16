@@ -8,9 +8,17 @@
 #include <QMessageBox>
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QScrollBar>
 #include <QPainter>
+#include <QPainterPath>
+#include <QPixmap>
+#include <QFontMetrics>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QProcess>
+#include <QStandardPaths>
 #include <QMetaObject>
 #include <QPointer>
 #include <chrono>
@@ -40,10 +48,267 @@ QString formatFileSize(qint64 bytes) {
         return QString("%1 B").arg(bytes);
     }
     if (bytes < 1024 * 1024) {
-        return QString::number(static_cast<double>(bytes) / 1024.0, 'f', 1) + " KB";
+        return QString::number(static_cast<double>(bytes) / 1024.0, 'f', 2) + " KB";
     }
     return QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0), 'f', 2) + " MB";
 }
+
+enum class FileCategory {
+    Image,
+    Video,
+    Audio,
+    Pdf,
+    Document,
+    Spreadsheet,
+    Presentation,
+    Archive,
+    Other
+};
+
+FileCategory classifyFileExt(const QString& extLower) {
+    if (extLower == "png" || extLower == "jpg" || extLower == "jpeg" ||
+        extLower == "gif" || extLower == "bmp" || extLower == "webp" || extLower == "ico") {
+        return FileCategory::Image;
+    }
+    if (extLower == "mp4" || extLower == "mkv" || extLower == "avi" ||
+        extLower == "mov" || extLower == "webm" || extLower == "wmv" ||
+        extLower == "flv" || extLower == "m4v") {
+        return FileCategory::Video;
+    }
+    if (extLower == "mp3" || extLower == "wav" || extLower == "flac" ||
+        extLower == "aac" || extLower == "ogg" || extLower == "m4a" || extLower == "wma") {
+        return FileCategory::Audio;
+    }
+    if (extLower == "pdf") return FileCategory::Pdf;
+    if (extLower == "doc" || extLower == "docx" || extLower == "txt" ||
+        extLower == "rtf" || extLower == "md") return FileCategory::Document;
+    if (extLower == "xls" || extLower == "xlsx" || extLower == "csv") return FileCategory::Spreadsheet;
+    if (extLower == "ppt" || extLower == "pptx") return FileCategory::Presentation;
+    if (extLower == "zip" || extLower == "rar" || extLower == "7z" ||
+        extLower == "tar" || extLower == "gz") return FileCategory::Archive;
+    return FileCategory::Other;
+}
+
+class FileTypeIconWidget : public QWidget {
+public:
+    FileTypeIconWidget(FileCategory category, const QString& extUpper, QWidget* parent = nullptr)
+        : QWidget(parent), m_category(category), m_ext(extUpper) {
+        setFixedSize(44, 44);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+
+        QColor bg("#64748B");
+        switch (m_category) {
+            case FileCategory::Video:        bg = QColor("#9B6BFF"); break;
+            case FileCategory::Audio:        bg = QColor("#0EA5E9"); break;
+            case FileCategory::Image:        bg = QColor("#10B981"); break;
+            case FileCategory::Pdf:          bg = QColor("#EF4444"); break;
+            case FileCategory::Document:     bg = QColor("#2563EB"); break;
+            case FileCategory::Spreadsheet:  bg = QColor("#16A34A"); break;
+            case FileCategory::Presentation: bg = QColor("#EA580C"); break;
+            case FileCategory::Archive:      bg = QColor("#D97706"); break;
+            case FileCategory::Other:        bg = QColor("#64748B"); break;
+        }
+
+        // Ve than icon bo goc co nep gap goc phai tren
+        const qreal fold = 10.0;
+        QPainterPath body;
+        body.addRoundedRect(QRectF(2.0, 2.0, width() - 4.0, height() - 4.0), 8.0, 8.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(bg);
+        p.drawPath(body);
+
+        // Ve tam giac nep gap mo o goc phai tren
+        QPainterPath corner;
+        corner.moveTo(width() - 2.0 - fold, 2.0);
+        corner.lineTo(width() - 2.0, 2.0 + fold);
+        corner.lineTo(width() - 2.0 - fold, 2.0 + fold);
+        corner.closeSubpath();
+        p.setBrush(QColor(255, 255, 255, 70));
+        p.drawPath(corner);
+
+        p.setPen(Qt::white);
+        if (m_category == FileCategory::Video) {
+            // Ve nut Play trang giua icon (giong mau Zalo)
+            QPolygonF tri;
+            tri << QPointF(17.5, 14.5) << QPointF(17.5, 29.5) << QPointF(30.0, 22.0);
+            p.setPen(Qt::NoPen);
+            p.setBrush(Qt::white);
+            p.drawPolygon(tri);
+        } else {
+            QString label = m_ext.isEmpty() ? "FILE" : m_ext.left(4);
+            QFont f("Segoe UI");
+            f.setPixelSize(label.size() >= 4 ? 10 : 11);
+            f.setBold(true);
+            p.setFont(f);
+            p.drawText(rect().adjusted(2, 4, -2, -2), Qt::AlignCenter, label);
+        }
+    }
+
+private:
+    FileCategory m_category;
+    QString m_ext;
+};
+
+class MediaPreviewButton : public QPushButton {
+public:
+    MediaPreviewButton(FileCategory category, const QPixmap& pixmap, const QString& extUpper, QWidget* parent = nullptr)
+        : QPushButton(parent), m_category(category), m_pixmap(pixmap), m_ext(extUpper) {
+        setCursor(Qt::PointingHandCursor);
+        setFlat(true);
+        setStyleSheet("border: none; background: transparent;");
+        if (category == FileCategory::Image && !m_pixmap.isNull()) {
+            const QSize scaled = m_pixmap.size().scaled(332, 210, Qt::KeepAspectRatio);
+            setFixedSize(qMax(160, scaled.width()), qMax(96, scaled.height()));
+        } else if (category == FileCategory::Video) {
+            setFixedSize(332, 166);
+        } else {
+            setFixedSize(332, 62);
+        }
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+
+        const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        QPainterPath clip;
+        clip.addRoundedRect(r, 10.0, 10.0);
+        p.setClipPath(clip);
+
+        if (m_category == FileCategory::Image && !m_pixmap.isNull()) {
+            p.fillRect(r, QColor("#0F172A"));
+            const QPixmap scaled = m_pixmap.scaled(size(), Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            const int x = (width() - scaled.width()) / 2;
+            const int y = (height() - scaled.height()) / 2;
+            p.drawPixmap(x, y, scaled);
+        } else if (m_category == FileCategory::Video) {
+            p.fillRect(r, QColor("#101B27"));
+            // Vong tron nut Play o giua (giong anh mau)
+            const QPointF center = r.center();
+            p.setPen(Qt::NoPen);
+            p.setBrush(underMouse() ? QColor(120, 134, 152, 220) : QColor(88, 100, 114, 195));
+            p.drawEllipse(center, 23.0, 23.0);
+
+            QPolygonF playTri;
+            playTri << QPointF(center.x() - 6.0, center.y() - 9.0)
+                    << QPointF(center.x() - 6.0, center.y() + 9.0)
+                    << QPointF(center.x() + 10.0, center.y());
+            p.setBrush(Qt::white);
+            p.drawPolygon(playTri);
+
+            // Nhan dinh dang video nho goc phai duoi
+            QFont f("Segoe UI");
+            f.setPixelSize(10);
+            f.setBold(true);
+            p.setFont(f);
+            const QRectF tagRect(r.right() - 48, r.bottom() - 24, 40, 18);
+            p.setBrush(QColor(0, 0, 0, 140));
+            p.drawRoundedRect(tagRect, 5.0, 5.0);
+            p.setPen(Qt::white);
+            p.drawText(tagRect, Qt::AlignCenter, m_ext);
+        } else {
+            // Audio preview strip
+            p.fillRect(r, QColor("#101B27"));
+            const QPointF playCenter(32.0, r.center().y());
+            p.setPen(Qt::NoPen);
+            p.setBrush(underMouse() ? QColor("#38BDF8") : QColor("#0EA5E9"));
+            p.drawEllipse(playCenter, 17.0, 17.0);
+
+            QPolygonF playTri;
+            playTri << QPointF(playCenter.x() - 4.5, playCenter.y() - 6.5)
+                    << QPointF(playCenter.x() - 4.5, playCenter.y() + 6.5)
+                    << QPointF(playCenter.x() + 7.5, playCenter.y());
+            p.setBrush(Qt::white);
+            p.drawPolygon(playTri);
+
+            // Ve cac cot song am thanh
+            const int heights[] = {10, 20, 14, 28, 18, 24, 12, 26, 20, 14, 22, 16, 10, 18, 12};
+            p.setBrush(QColor("#38BDF8"));
+            for (int i = 0; i < 15; ++i) {
+                const qreal bx = 64.0 + i * 9.0;
+                const qreal bh = heights[i];
+                p.drawRoundedRect(QRectF(bx, r.center().y() - bh / 2.0, 4.0, bh), 2.0, 2.0);
+            }
+
+            QFont f("Segoe UI");
+            f.setPixelSize(11);
+            f.setBold(true);
+            p.setFont(f);
+            p.setPen(QColor("#CBD5E1"));
+            p.drawText(QRectF(206.0, 0.0, r.width() - 216.0, r.height()),
+                       Qt::AlignVCenter | Qt::AlignRight, "Nhấn để phát " + m_ext);
+        }
+    }
+
+private:
+    FileCategory m_category;
+    QPixmap m_pixmap;
+    QString m_ext;
+};
+
+class ActionIconButton : public QPushButton {
+public:
+    enum class Kind { Folder, Download };
+
+    ActionIconButton(Kind kind, const QString& tooltip, QWidget* parent = nullptr)
+        : QPushButton(parent), m_kind(kind) {
+        setObjectName("fileCardActionBtn");
+        setFixedSize(30, 30);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip(tooltip);
+        setFlat(true);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+
+        const QRectF r = QRectF(rect()).adjusted(0.75, 0.75, -0.75, -0.75);
+        const bool hovered = underMouse();
+        const QColor borderCol = hovered ? QColor("#0084FF") : QColor(148, 163, 184, 120);
+        const QColor fillCol = hovered ? QColor(0, 132, 255, 36) : QColor(15, 23, 42, 35);
+        const QColor strokeCol = hovered ? QColor("#0084FF") : palette().color(QPalette::WindowText);
+
+        p.setPen(QPen(borderCol, 1.2));
+        p.setBrush(fillCol);
+        p.drawRoundedRect(r, 6.0, 6.0);
+
+        QPen iconPen(strokeCol, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        p.setPen(iconPen);
+        p.setBrush(Qt::NoBrush);
+
+        if (m_kind == Kind::Folder) {
+            QPainterPath path;
+            path.moveTo(8.0, 11.0);
+            path.lineTo(12.5, 11.0);
+            path.lineTo(14.5, 13.0);
+            path.lineTo(22.0, 13.0);
+            path.lineTo(22.0, 21.0);
+            path.lineTo(8.0, 21.0);
+            path.closeSubpath();
+            p.drawPath(path);
+        } else {
+            // Mui ten tai xuong + khay day
+            p.drawLine(QPointF(15.0, 8.5), QPointF(15.0, 17.5));
+            p.drawLine(QPointF(11.5, 14.5), QPointF(15.0, 18.0));
+            p.drawLine(QPointF(18.5, 14.5), QPointF(15.0, 18.0));
+            p.drawLine(QPointF(9.5, 21.0), QPointF(20.5, 21.0));
+        }
+    }
+
+private:
+    Kind m_kind;
+};
 
 class CircleBadgeLabel : public QLabel {
 public:
@@ -91,10 +356,12 @@ MainWindow::MainWindow(QWidget* parent)
     QDir curDir = QDir::current();
     if (curDir.dirName().compare("runtime", Qt::CaseInsensitive) == 0 &&
         QFileInfo::exists(curDir.filePath("../lan_chat.exe"))) {
-        m_chatManager.setDownloadDir(curDir.absoluteFilePath("../downloads").toUtf8().toStdString());
+        m_downloadDirPath = curDir.absoluteFilePath("../downloads");
     } else {
-        m_chatManager.setDownloadDir(curDir.absoluteFilePath("downloads").toUtf8().toStdString());
+        m_downloadDirPath = curDir.absoluteFilePath("downloads");
     }
+    QDir().mkpath(m_downloadDirPath);
+    m_chatManager.setDownloadDir(m_downloadDirPath.toUtf8().toStdString());
 
     m_refreshTimer = new QTimer(this);
     connect(m_refreshTimer, &QTimer::timeout, this, &MainWindow::onRefreshPeerList);
@@ -221,12 +488,23 @@ void MainWindow::setupBackendCallbacks() {
             if (!w || w->m_sessionId.load() != epoch) return;
             const QString qKey = QString::fromStdString(peerKey);
             if (qKey == w->m_currentPeerKey) {
-                w->renderMessageBubble(
-                    QString::fromUtf8(msg.sender.c_str()),
-                    QString::fromUtf8(msg.text.c_str()),
-                    formatTimePoint(msg.timestamp),
-                    msg.isMine
-                );
+                if (msg.isFile) {
+                    w->renderFileBubble(
+                        QString::fromUtf8(msg.sender.c_str()),
+                        QString::fromUtf8(msg.fileName.c_str()),
+                        QString::fromUtf8(msg.filePath.c_str()),
+                        static_cast<qint64>(msg.fileSize),
+                        formatTimePoint(msg.timestamp),
+                        msg.isMine
+                    );
+                } else {
+                    w->renderMessageBubble(
+                        QString::fromUtf8(msg.sender.c_str()),
+                        QString::fromUtf8(msg.text.c_str()),
+                        formatTimePoint(msg.timestamp),
+                        msg.isMine
+                    );
+                }
                 w->scrollToBottom();
             }
         }, Qt::QueuedConnection);
@@ -793,6 +1071,37 @@ void MainWindow::applyStyleSheet() {
             font-weight: 500;
         }
 
+        #myFileCard {
+            background-color: #EBF5FF;
+            border: 1px solid #C6E0FF;
+            border-radius: 14px;
+        }
+
+        #peerFileCard {
+            background-color: #F0F2F5;
+            border: 1px solid #E4E6EB;
+            border-radius: 14px;
+        }
+
+        #fileCardName {
+            font-size: 13px;
+            font-weight: 700;
+            color: #050505;
+            background: transparent;
+        }
+
+        #fileCardMeta {
+            font-size: 11.5px;
+            color: #556070;
+            background: transparent;
+        }
+
+        #fileCardTime {
+            font-size: 11px;
+            color: #65676B;
+            background: transparent;
+        }
+
         #systemMessageLabel {
             color: #65676B;
             font-size: 12px;
@@ -878,6 +1187,258 @@ void MainWindow::renderMessageBubble(const QString& sender, const QString& text,
     ++m_renderedMsgCount;
 }
 
+void MainWindow::revealFileInFolder(const QString& filePath) {
+    const QFileInfo fi(filePath);
+    if (fi.exists()) {
+        const QString nativePath = QDir::toNativeSeparators(fi.absoluteFilePath());
+        QProcess::startDetached("explorer.exe", QStringList() << "/select," << nativePath);
+    } else {
+        const QString fallbackDir = fi.absolutePath().isEmpty() ? m_downloadDirPath : fi.absolutePath();
+        QDir().mkpath(fallbackDir);
+        QDesktopServices::openUrl(QUrl::fromLocalFile(fallbackDir));
+    }
+}
+
+QString MainWindow::ensureFileAutoDownloaded(const QString& sourcePath, const QString& fileName) {
+    auto it = m_downloadedFiles.find(sourcePath);
+    if (it != m_downloadedFiles.end() && QFileInfo::exists(it->second)) {
+        return it->second;
+    }
+
+    QDir dlDir(m_downloadDirPath);
+    dlDir.mkpath(".");
+
+    const QFileInfo srcInfo(sourcePath);
+    if (!srcInfo.exists()) {
+        return sourcePath;
+    }
+
+    // Neu tep da nam san trong thu muc downloads/ (duoc TcpConnection luu san)
+    const QString srcCanonicalDir = QFileInfo(srcInfo.absolutePath()).canonicalFilePath();
+    const QString dlCanonicalDir = QFileInfo(dlDir.absolutePath()).canonicalFilePath();
+    if (!srcCanonicalDir.isEmpty() && srcCanonicalDir == dlCanonicalDir) {
+        m_downloadedFiles[sourcePath] = srcInfo.absoluteFilePath();
+        return srcInfo.absoluteFilePath();
+    }
+
+    // Neu tep nam o noi khac thi tu dong sao chep vao thu muc downloads/
+    QString targetPath = dlDir.filePath(fileName);
+    int counter = 1;
+    const QString base = QFileInfo(fileName).completeBaseName();
+    const QString ext = QFileInfo(fileName).suffix();
+    while (QFileInfo::exists(targetPath)) {
+        const QString numbered = ext.isEmpty()
+            ? QString("%1 (%2)").arg(base).arg(counter++)
+            : QString("%1 (%2).%3").arg(base).arg(counter++).arg(ext);
+        targetPath = dlDir.filePath(numbered);
+    }
+
+    if (QFile::copy(sourcePath, targetPath)) {
+        m_downloadedFiles[sourcePath] = targetPath;
+        return targetPath;
+    }
+
+    m_downloadedFiles[sourcePath] = srcInfo.absoluteFilePath();
+    return srcInfo.absoluteFilePath();
+}
+
+void MainWindow::renderFileBubble(const QString& sender,
+                                  const QString& fileName,
+                                  const QString& filePath,
+                                  qint64 fileSize,
+                                  const QString& timeStr,
+                                  bool isMine) {
+    Q_UNUSED(sender);
+
+    const QFileInfo fi(filePath);
+    const qint64 actualSize = (fileSize > 0) ? fileSize : (fi.exists() ? fi.size() : 0);
+    const QString extLower = QFileInfo(fileName).suffix().toLower();
+    const QString extUpper = extLower.isEmpty() ? "FILE" : extLower.toUpper();
+    const FileCategory category = classifyFileExt(extLower);
+
+    QWidget* rowWidget = new QWidget(m_scrollContent);
+    QHBoxLayout* rowLayout = new QHBoxLayout(rowWidget);
+    rowLayout->setContentsMargins(0, 4, 0, 4);
+    rowLayout->setSpacing(8);
+
+    QFrame* card = new QFrame(rowWidget);
+    card->setObjectName(isMine ? "myFileCard" : "peerFileCard");
+    card->setFixedWidth(356);
+
+    QVBoxLayout* cardLayout = new QVBoxLayout(card);
+    cardLayout->setContentsMargins(12, 12, 12, 10);
+    cardLayout->setSpacing(10);
+
+    // 1. Khung xem truoc (hinh anh that / video play box / audio waveform)
+    if (category == FileCategory::Image) {
+        QPixmap pix;
+        if (fi.exists()) {
+            pix.load(filePath);
+        }
+        if (!pix.isNull()) {
+            auto* previewBtn = new MediaPreviewButton(FileCategory::Image, pix, extUpper, card);
+            previewBtn->setToolTip("Nhấn để mở xem ảnh gốc");
+            connect(previewBtn, &QPushButton::clicked, this, [this, filePath, fileName, isMine]() {
+                QString openTarget = filePath;
+                if (!isMine) {
+                    openTarget = ensureFileAutoDownloaded(filePath, fileName);
+                }
+                if (QFileInfo::exists(openTarget)) {
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(openTarget));
+                }
+            });
+            cardLayout->addWidget(previewBtn, 0, Qt::AlignHCenter);
+        }
+    } else if (category == FileCategory::Video || category == FileCategory::Audio) {
+        auto* previewBtn = new MediaPreviewButton(category, QPixmap(), extUpper, card);
+        previewBtn->setToolTip(category == FileCategory::Video ? "Nhấn để mở phát video" : "Nhấn để phát âm thanh");
+        connect(previewBtn, &QPushButton::clicked, this, [this, filePath, fileName, isMine]() {
+            QString openTarget = filePath;
+            if (!isMine) {
+                openTarget = ensureFileAutoDownloaded(filePath, fileName);
+            }
+            if (QFileInfo::exists(openTarget)) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(openTarget));
+            }
+        });
+        cardLayout->addWidget(previewBtn, 0, Qt::AlignHCenter);
+    }
+
+    // 2. Hang thong tin file: Icon loai file + Ten/Dung luong/Kieu/Trang thai + 2 nut thao tac
+    QHBoxLayout* infoRow = new QHBoxLayout();
+    infoRow->setContentsMargins(0, 0, 0, 0);
+    infoRow->setSpacing(10);
+
+    auto* typeIcon = new FileTypeIconWidget(category, extUpper, card);
+    infoRow->addWidget(typeIcon, 0, Qt::AlignVCenter);
+
+    QVBoxLayout* textCol = new QVBoxLayout();
+    textCol->setContentsMargins(0, 0, 0, 0);
+    textCol->setSpacing(4);
+
+    QFont nameFont("Segoe UI");
+    nameFont.setPixelSize(13);
+    nameFont.setBold(true);
+    const QFontMetrics fm(nameFont);
+    const QString elidedName = fm.elidedText(fileName, Qt::ElideMiddle, 200);
+
+    QLabel* nameLabel = new QLabel(elidedName, card);
+    nameLabel->setObjectName("fileCardName");
+    nameLabel->setTextFormat(Qt::PlainText);
+    nameLabel->setToolTip(fileName);
+
+    const bool alreadyDownloaded = isMine || (m_downloadedFiles.find(filePath) != m_downloadedFiles.end());
+    auto buildMetaText = [actualSize, extUpper, isMine](bool downloaded) {
+        const QString statusText = isMine
+            ? "Đã gửi"
+            : (downloaded ? "Đã tải về máy" : "Chưa tải");
+        return QString("%1  •  %2  •  %3").arg(formatFileSize(actualSize), extUpper, statusText);
+    };
+
+    QLabel* metaLabel = new QLabel(buildMetaText(alreadyDownloaded), card);
+    metaLabel->setObjectName("fileCardMeta");
+    metaLabel->setTextFormat(Qt::PlainText);
+
+    textCol->addWidget(nameLabel);
+    textCol->addWidget(metaLabel);
+    infoRow->addLayout(textCol, 1);
+
+    QHBoxLayout* btnCol = new QHBoxLayout();
+    btnCol->setContentsMargins(0, 0, 0, 0);
+    btnCol->setSpacing(6);
+
+    auto* folderBtn = new ActionIconButton(
+        ActionIconButton::Kind::Folder,
+        "Mở thư mục chứa file (tự động tải nếu chưa tải)",
+        card);
+    auto* downloadBtn = new ActionIconButton(
+        ActionIconButton::Kind::Download,
+        "Tải xuống tệp tin",
+        card);
+
+    btnCol->addWidget(folderBtn, 0, Qt::AlignBottom);
+    btnCol->addWidget(downloadBtn, 0, Qt::AlignBottom);
+    infoRow->addLayout(btnCol, 0);
+
+    cardLayout->addLayout(infoRow);
+
+    // 3. Dong thoi gian o goc duoi ben trai
+    QLabel* timeLabel = new QLabel(timeStr, card);
+    timeLabel->setObjectName("fileCardTime");
+    timeLabel->setTextFormat(Qt::PlainText);
+    cardLayout->addWidget(timeLabel, 0, Qt::AlignLeft);
+
+    // Su kien nut Mo thu muc: neu chua tai thi tu dong tai vao downloads/ roi mo Explorer
+    QPointer<QLabel> metaPtr(metaLabel);
+    connect(folderBtn, &QPushButton::clicked, this, [this, filePath, fileName, isMine, metaPtr, buildMetaText]() {
+        if (!isMine && m_downloadedFiles.find(filePath) == m_downloadedFiles.end()) {
+            const QString savedPath = ensureFileAutoDownloaded(filePath, fileName);
+            if (metaPtr) {
+                metaPtr->setText(buildMetaText(true));
+            }
+            showNotification(QString("Đã tự động tải %1 và mở thư mục!").arg(fileName), false);
+            revealFileInFolder(savedPath);
+            return;
+        }
+        QString targetPath = filePath;
+        auto it = m_downloadedFiles.find(filePath);
+        if (it != m_downloadedFiles.end() && QFileInfo::exists(it->second)) {
+            targetPath = it->second;
+        }
+        revealFileInFolder(targetPath);
+    });
+
+    // Su kien nut Tai xuong: luu tep ve vi tri nguoi dung chon (mac dinh thu muc Downloads/downloads)
+    connect(downloadBtn, &QPushButton::clicked, this, [this, filePath, fileName, metaPtr, buildMetaText]() {
+        if (!QFileInfo::exists(filePath)) {
+            QMessageBox::warning(this, "Không tìm thấy tệp",
+                QString("Tệp %1 không còn tồn tại tại đường dẫn cũ.").arg(fileName));
+            return;
+        }
+        QString defaultDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        if (defaultDir.isEmpty()) {
+            defaultDir = m_downloadDirPath;
+        }
+        const QString destPath = QFileDialog::getSaveFileName(
+            this,
+            "Tải xuống tệp tin",
+            QDir(defaultDir).filePath(fileName),
+            "All Files (*.*)"
+        );
+        if (destPath.isEmpty()) {
+            return;
+        }
+        const QString srcCanon = QFileInfo(filePath).canonicalFilePath();
+        const QString dstCanon = QFileInfo(destPath).canonicalFilePath();
+        if (srcCanon.isEmpty() || srcCanon != dstCanon) {
+            if (QFileInfo::exists(destPath)) {
+                QFile::remove(destPath);
+            }
+            if (!QFile::copy(filePath, destPath)) {
+                QMessageBox::warning(this, "Lỗi tải xuống",
+                    QString("Không thể lưu tệp tới:\n%1").arg(destPath));
+                return;
+            }
+        }
+        m_downloadedFiles[filePath] = destPath;
+        if (metaPtr) {
+            metaPtr->setText(buildMetaText(true));
+        }
+        showNotification(QString("Đã tải xuống %1 thành công!").arg(fileName), false);
+    });
+
+    if (isMine) {
+        rowLayout->addStretch(1);
+        rowLayout->addWidget(card);
+    } else {
+        rowLayout->addWidget(card);
+        rowLayout->addStretch(1);
+    }
+
+    m_messagesLayout->insertWidget(m_messagesLayout->count() - 1, rowWidget);
+    ++m_renderedMsgCount;
+}
+
 void MainWindow::appendSystemNotice(const QString& text, bool isError) {
     QLabel* notice = new QLabel(text, m_scrollContent);
     notice->setObjectName("systemMessageLabel");
@@ -929,6 +1490,7 @@ void MainWindow::setMyProfile(const QString& name, const QString& ip, int port) 
     joinAllConnectTasks();
     m_manualPeers.clear();
     m_receivingPeers.clear();
+    m_downloadedFiles.clear();
     m_activeFileTransfers = 0;
 
     if (!m_tcpServer.start(port)) {
@@ -1277,8 +1839,8 @@ void MainWindow::startFileTransferUi(const QString& filePath, const QString& fil
                 w->setFileProgress(percent, QString("Đang gửi %1 (%2%)...").arg(fileName).arg(percent));
             }, Qt::QueuedConnection);
         },
-        [self, epoch, fileName, targetKey](bool success, const std::string& err) {
-            QMetaObject::invokeMethod(self, [self, epoch, fileName, targetKey, success, err]() {
+        [self, epoch, filePath, fileName, fileSize, targetKey](bool success, const std::string& err) {
+            QMetaObject::invokeMethod(self, [self, epoch, filePath, fileName, fileSize, targetKey, success, err]() {
                 MainWindow* w = self.data();
                 if (!w || w->m_sessionId.load() != epoch) return;
                 w->m_sendFileBtn->setEnabled(!w->m_currentPeerKey.isEmpty());
@@ -1289,7 +1851,8 @@ void MainWindow::startFileTransferUi(const QString& filePath, const QString& fil
                         const auto hist = w->m_chatManager.getHistory(targetKey.toUtf8().toStdString());
                         if (hist.size() > w->m_renderedMsgCount) {
                             const QString now = QDateTime::currentDateTime().toString("hh:mm");
-                            w->appendChatMessage(w->m_myName, QString("[File đính kèm] %1").arg(fileName), now, true);
+                            w->renderFileBubble(w->m_myName, fileName, filePath, fileSize, now, true);
+                            w->scrollToBottom();
                         }
                     }
                     w->finishOneFileTransferUi(2000);
@@ -1401,12 +1964,23 @@ void MainWindow::onPeerSelected(QListWidgetItem* item) {
 
     const auto history = m_chatManager.getHistory(peerKeyUtf8);
     for (const auto& msg : history) {
-        renderMessageBubble(
-            QString::fromUtf8(msg.sender.c_str()),
-            QString::fromUtf8(msg.text.c_str()),
-            formatTimePoint(msg.timestamp),
-            msg.isMine
-        );
+        if (msg.isFile) {
+            renderFileBubble(
+                QString::fromUtf8(msg.sender.c_str()),
+                QString::fromUtf8(msg.fileName.c_str()),
+                QString::fromUtf8(msg.filePath.c_str()),
+                static_cast<qint64>(msg.fileSize),
+                formatTimePoint(msg.timestamp),
+                msg.isMine
+            );
+        } else {
+            renderMessageBubble(
+                QString::fromUtf8(msg.sender.c_str()),
+                QString::fromUtf8(msg.text.c_str()),
+                formatTimePoint(msg.timestamp),
+                msg.isMine
+            );
+        }
     }
     scrollToBottom();
 
@@ -1516,6 +2090,11 @@ void MainWindow::onToggleTheme() {
             #sendBtn { background-color: #5865F2; color: #FFFFFF; border: none; border-radius: 20px; font-size: 15px; }
             #myBubble { background-color: #5865F2; color: #FFFFFF; border-radius: 18px; padding: 9px 16px; font-size: 14px; }
             #peerBubble { background-color: #383A40; color: #DBDEE1; border-radius: 18px; padding: 9px 16px; font-size: 14px; }
+            #myFileCard { background-color: #1F334A; border: 1px solid #2E4868; border-radius: 14px; }
+            #peerFileCard { background-color: #2B2D31; border: 1px solid #3F4147; border-radius: 14px; }
+            #fileCardName { font-size: 13px; font-weight: 700; color: #FFFFFF; background: transparent; }
+            #fileCardMeta { font-size: 11.5px; color: #A0B3C6; background: transparent; }
+            #fileCardTime { font-size: 11px; color: #949BA4; background: transparent; }
             #systemMessageLabel { color: #949BA4; font-size: 12px; font-weight: 600; padding: 6px 0; }
         )");
     } else {
@@ -1535,6 +2114,7 @@ void MainWindow::onDisconnectClicked() {
     joinAllConnectTasks();
     m_manualPeers.clear();
     m_receivingPeers.clear();
+    m_downloadedFiles.clear();
     m_activeFileTransfers = 0;
     m_renderedMsgCount = 0;
 

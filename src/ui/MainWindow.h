@@ -75,6 +75,9 @@ private:
     void setupBackendCallbacks();
     void applyStyleSheet();
     void renderMessageBubble(const QString& sender, const QString& text, const QString& timeStr, bool isMine);
+    void renderFileBubble(const QString& sender, const QString& fileName, const QString& filePath, qint64 fileSize, const QString& timeStr, bool isMine);
+    void revealFileInFolder(const QString& filePath);
+    QString ensureFileAutoDownloaded(const QString& sourcePath, const QString& fileName);
     void appendSystemNotice(const QString& text, bool isError = false);
     void showNotification(const QString& text, bool isAlert = false);
     void updatePeerUnreadBadge(const QString& peerKey, int unreadCount);
@@ -134,6 +137,8 @@ private:
     std::vector<ConnectTask> m_connectTasks;
     std::set<QString> m_manualPeers;
     std::set<QString> m_receivingPeers;
+    std::map<QString, QString> m_downloadedFiles;
+    QString m_downloadDirPath;
     int m_activeFileTransfers = 0;
     std::size_t m_renderedMsgCount = 0;
     std::atomic<std::uint64_t> m_sessionId{0};
